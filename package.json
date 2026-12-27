@@ -1,0 +1,34 @@
+{
+  "author": "Willian Muller",
+  "dependencies": {
+    "@recast-navigation/core": "0.44.0",
+    "@recast-navigation/three": "0.44.0",
+    "@tanstack/react-query": "^5.100.10",
+    "fastnoise-lite": "1.1.1",
+    "lucide-react": "^0.469.0",
+    "meshoptimizer": "1.3.0",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5",
+    "three": "^0.170.0"
+  },
+  "description": "Última Cidade — jogo de estratégia e RPG de sobrevivência zumbi com evolução infinita",
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.13",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@types/three": "^0.170.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.1.13",
+    "typescript": "^5.6.3",
+    "vite": "^6.3.5"
+  },
+  "name": "ultima-cidade",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite",
+    "preview": "vite preview"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}
