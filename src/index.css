@@ -1,0 +1,46 @@
+@import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Chakra Petch", system-ui, sans-serif;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0d1117;
+  --surface: #161c26;
+  --surface2: #1d2635;
+  --text: #eef2f7;
+  --dim: #8b98a9;
+  --border: #2a3547;
+  --accent: #f5b942;
+  --on-accent: #231803;
+}
+
+body {
+  background: var(--bg);
+  margin: 0;
+  font-family: system-ui, sans-serif;
+}
+
+.font-display { font-family: var(--font-display); }
+.pt-safe { padding-top: env(safe-area-inset-top); }
+.pb-safe { padding-bottom: env(safe-area-inset-bottom); }
+
+@keyframes pop-in {
+  from { transform: scale(0.92) translateY(8px); opacity: 0; }
+  to { transform: scale(1) translateY(0); opacity: 1; }
+}
+.pop-in { animation: pop-in 0.22s ease-out; }
+
+@keyframes toast-in {
+  from { transform: translateY(10px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.toast-in { animation: toast-in 0.2s ease-out; }
+
+@keyframes pulse-danger {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.pulse-danger { animation: pulse-danger 1s ease-in-out infinite; }
