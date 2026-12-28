@@ -293,12 +293,12 @@ export function getTextures(): TexSet {
   }, 66);
 
   const asphalt = makeCanvas(S, (g, rnd) => {
-    g.fillStyle = "#3c3f43";
+    g.fillStyle = "#57585a";
     g.fillRect(0, 0, S, S);
     speckle(g, rnd, S, 2600, ["#4a4e53", "#2f3236", "#565b61", "#26292d"], 0.7, 2.4, 0.8);
     speckle(g, rnd, S, 70, ["#6d6248", "#54492f"], 4, 14, 0.4); // terra sobre o asfalto
     for (let i = 0; i < 5; i++) { // remendos de piche mais escuros e lisos
-      g.fillStyle = "rgba(24,25,28,0.55)";
+      g.fillStyle = "rgba(24,25,28,0.16)";
       g.fillRect(rnd() * S * 0.8, rnd() * S * 0.8, 34 + rnd() * 70, 22 + rnd() * 44);
     }
     for (let i = 0; i < 12; i++) {

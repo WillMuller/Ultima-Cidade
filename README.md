@@ -10,6 +10,10 @@ Em Última Cidade, sobreviver não é apenas lutar. É administrar uma comunidad
 
 O jogo foi pensado para partidas longas e evolução contínua: um meta-jogo infinito, em que a cidade cresce, se especializa e enfrenta desafios cada vez maiores, sem um ponto final fixo — a sua história dura enquanto a cidade resistir.
 
+![Tela inicial com a placa da cidade ao entardecer](docs/tela-inicial.jpg)
+
+![Cidade durante o dia, com o painel de construção aberto](docs/construir.jpg)
+
 ## Funcionalidades principais
 
 - **Cidade viva em 3D** — um cenário urbano tridimensional que evolui com as suas decisões, com ciclo de dia e noite.
@@ -39,6 +43,27 @@ npm run dev
 ```
 
 Depois, abra no navegador o endereço local exibido no terminal.
+
+## Controles
+
+| Ação | Computador | Celular |
+| --- | --- | --- |
+| Girar a câmera | Arrastar ou setas | Arrastar |
+| Aproximar | Roda do mouse, `+` e `-` | Pinça |
+| Pausar | Espaço | Botão ao lado do relógio |
+| Abrir um painel | Clicar na placa ou teclas `1` a `5` | Tocar na placa |
+| Fechar o painel | `Esc` | Botão X |
+
+## Organização do código
+
+- `src/game.ts`: regras e simulação do jogo, sem interface.
+- `src/App.tsx`: ciclo do jogo, salvamento, teclado e montagem da tela.
+- `src/ui/`: tela inicial, quadro de situação, menu de placas e os painéis.
+- `src/City3D.tsx`: cena 3D, câmera, clima, horda e níveis de qualidade gráfica.
+- `src/scenery.ts`: vegetação, ruínas, neve e placas geradas em código.
+- `src/character.ts` e `src/textures.ts`: personagens e texturas procedurais.
+- `src/movement.ts`: moradores contornando os prédios.
+- `src/merge.ts`: fusão de peças para reduzir chamadas de desenho.
 
 ## Autor
 
