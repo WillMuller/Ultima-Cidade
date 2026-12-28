@@ -1,46 +1,236 @@
-@import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&display=swap');
+@import "@fontsource-variable/overpass";
 @import "tailwindcss";
 
+/* tela larga, ou celular deitado: painéis nas laterais em vez de empilhados */
+@custom-variant largo {
+  @media (min-width: 1024px) { @slot; }
+  @media (min-width: 700px) and (max-height: 500px) { @slot; }
+}
+/* declaradas depois de "largo" para poder sobrescrevê-la */
+@custom-variant mesa (@media (min-width: 1024px));
+@custom-variant amplo (@media (min-width: 1400px));
+
+/* Placas de estrada: a comunidade sinalizou a cidade com o que achou na
+   rodovia. Verde de indicação, amarelo de advertência, asfalto no resto. */
 @theme {
-  --font-display: "Chakra Petch", system-ui, sans-serif;
+  --font-display: "Overpass Variable", system-ui, sans-serif;
+  --font-sans: "Overpass Variable", system-ui, sans-serif;
 }
 
 :root {
   color-scheme: dark;
-  --bg: #0d1117;
-  --surface: #161c26;
-  --surface2: #1d2635;
-  --text: #eef2f7;
-  --dim: #8b98a9;
-  --border: #2a3547;
-  --accent: #f5b942;
-  --on-accent: #231803;
+  --placa: #0e5a3c;
+  --refletivo: #f1f3ea;
+  --asfalto: #1c201f;
+  --asfalto-2: #272c2a;
+  --asfalto-3: #363d3a;
+  --dim: #b3bcb1;
+  --accent: #f6c21c;
+  --on-accent: #1d1a08;
+  --alerta: #c93a22;
 }
 
-body {
-  background: var(--bg);
-  margin: 0;
-  font-family: system-ui, sans-serif;
+body { background: var(--asfalto); margin: 0; font-family: var(--font-sans); }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+@layer components {
+  .titulo { font-weight: 800; font-size: 1.125rem; line-height: 1.3; }
+
+  /* moldura branca por dentro da borda, como nas placas de verdade */
+  .placa {
+    background: var(--placa);
+    color: var(--refletivo);
+    border-radius: 0.75rem;
+    box-shadow: inset 0 0 0 3px var(--placa), inset 0 0 0 5px var(--refletivo), 0 10px 30px rgb(0 0 0 / 0.4);
+  }
+  .chapa { background: rgb(28 32 31 / 0.9); border-radius: 0.625rem; box-shadow: 0 4px 18px rgb(0 0 0 / 0.35); }
+
+  .btn { border-radius: 0.5rem; transition: background-color 0.12s, transform 0.08s; }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn-amarelo { background: var(--accent); color: var(--on-accent); }
+  .btn-amarelo:hover:not(:disabled) { background: #ffd445; }
+  .btn-neutro { background: var(--asfalto-3); color: var(--refletivo); }
+  .btn-neutro:hover:not(:disabled) { background: #454e4a; }
+  .btn:disabled { background: var(--asfalto-2); color: #8d968c; }
+  .falta { text-decoration: underline wavy 1px; text-underline-offset: 3px; }
+  .btn:disabled .falta { color: #ff9a85; }
+
+  .secao { padding-block: 1.1rem; border-top: 1px solid rgb(255 255 255 / 0.1); }
+  .secao:first-child { padding-top: 0.25rem; border-top: 0; }
+
+  .losango { display: grid; place-items: center; background: var(--accent); color: var(--on-accent); rotate: 45deg; border-radius: 3px; }
+  .losango > * { rotate: -45deg; }
+  .losango[data-nivel="alto"] { background: var(--alerta); color: #fff; }
+
+  .abas {
+    position: sticky; top: -0.75rem; z-index: 5;
+    display: flex; gap: 0.25rem; overflow-x: auto; scrollbar-width: none;
+    margin: -0.75rem -1rem 0; padding: 0.75rem 1rem 0.625rem;
+    background: var(--asfalto);
+  }
+  .abas > button {
+    display: flex; flex: 1 0 auto; align-items: center; justify-content: center; gap: 0.5rem;
+    padding: 0.5rem 0.75rem; border-radius: 0.375rem;
+    background: rgb(255 255 255 / 0.07); font-size: 0.875rem; font-weight: 700; white-space: nowrap;
+  }
+  .abas > button:hover { background: rgb(255 255 255 / 0.14); }
+  .abas > button[aria-pressed="true"] { background: var(--refletivo); color: var(--asfalto); }
+
+  /* mapa rodoviário de papel, com as marcas da dobra */
+  .mapa {
+    position: relative; overflow: hidden; aspect-ratio: 4 / 3; border-radius: 0.375rem; color: #2b2a22;
+    background:
+      linear-gradient(90deg, transparent 33%, rgb(90 74 40 / 0.2) 33.3%, rgb(255 255 255 / 0.28) 33.6%, transparent 36%, transparent 66%, rgb(90 74 40 / 0.2) 66.6%, rgb(255 255 255 / 0.28) 66.9%, transparent 69%),
+      linear-gradient(transparent 49.4%, rgb(90 74 40 / 0.2) 50%, rgb(255 255 255 / 0.28) 50.5%, transparent 53%),
+      #e2d6b0;
+    box-shadow: inset 0 0 34px rgb(110 86 40 / 0.35);
+  }
+  .mapa > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .mapa .distancia { font: 700 12px var(--font-sans); paint-order: stroke; stroke: #f0e6c6; stroke-width: 4px; stroke-linejoin: round; }
+  .mapa .cidade {
+    position: absolute; left: 50%; top: 55%; translate: -50% -50%;
+    padding: 0.45rem 0.6rem 0.3rem; border-radius: 0.3rem; font-size: 0.8125rem; font-weight: 800; white-space: nowrap;
+    box-shadow: inset 0 0 0 1.5px var(--placa), inset 0 0 0 2.5px var(--refletivo), 0 2px 5px rgb(60 44 10 / 0.5);
+  }
+  .mapa .lugar { position: absolute; display: grid; width: 2.75rem; height: 2.75rem; place-items: center; translate: -50% -50%; }
+  .mapa .marco {
+    display: grid; place-items: center; min-width: 2.1rem; height: 2.1rem; padding: 0.1rem 0.2rem 0; border-radius: 99px;
+    background: var(--risco); color: #fff; font-size: 0.8125rem; font-weight: 800;
+    box-shadow: 0 0 0 2px #f0e6c6, 0 2px 5px rgb(60 44 10 / 0.5);
+  }
+  .mapa .lugar[aria-pressed="true"] .marco { box-shadow: 0 0 0 2px #f0e6c6, 0 0 0 5px var(--risco); }
+  .mapa .nome {
+    position: absolute; top: calc(50% + 1.3rem); left: 50%; translate: -50% 0; width: max-content; max-width: 7rem;
+    font-size: 0.8125rem; font-weight: 700; line-height: 1.1; text-align: center; text-wrap: balance;
+    text-shadow: 0 0 3px #f0e6c6, 0 0 3px #f0e6c6, 0 0 3px #f0e6c6, 0 0 5px #f0e6c6;
+  }
+  .mapa .de-lado .nome { top: 50%; left: calc(50% + 1.45rem); translate: 0 -50%; max-width: 11rem; text-align: left; }
+
+  .icone-hud { display: grid; place-items: center; height: 2.5rem; min-width: 2.5rem; padding-inline: 0.5rem; color: var(--refletivo); }
+  .icone-hud:hover { background: rgb(255 255 255 / 0.1); }
 }
 
-.font-display { font-family: var(--font-display); }
-.pt-safe { padding-top: env(safe-area-inset-top); }
-.pb-safe { padding-bottom: env(safe-area-inset-bottom); }
-
-@keyframes pop-in {
-  from { transform: scale(0.92) translateY(8px); opacity: 0; }
-  to { transform: scale(1) translateY(0); opacity: 1; }
+/* ---------- menu: placas no poste ---------- */
+.poste {
+  position: absolute;
+  background: linear-gradient(90deg, #4c5350, #b4bcb7 42%, #5b625f);
+  border-radius: 3px 3px 0 0;
 }
-.pop-in { animation: pop-in 0.22s ease-out; }
-
-@keyframes toast-in {
-  from { transform: translateY(10px); opacity: 0; }
-  to { transform: translateY(0); opacity: 1; }
+.placa-menu {
+  position: relative;
+  color: var(--tinta);
+  font-weight: 800;
+  line-height: 1;
+  transition: transform 0.16s ease-out, filter 0.16s;
 }
-.toast-in { animation: toast-in 0.2s ease-out; }
-
-@keyframes pulse-danger {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.45; }
+.placa-menu:hover { filter: brightness(1.1); }
+.placa-menu .aviso {
+  position: absolute; display: grid; place-items: center;
+  width: 1.15rem; height: 1.15rem; rotate: 45deg; border-radius: 3px;
+  background: var(--accent); color: var(--on-accent);
+  box-shadow: 0 0 0 1.5px var(--on-accent);
+  font-size: 0.75rem;
 }
+.placa-menu .aviso > span { rotate: -45deg; }
+
+/* celular: placas em pé na beira da estrada, cada uma no seu poste */
+.placas {
+  position: absolute; inset-inline: 0; bottom: 0; z-index: 30;
+  display: flex; gap: 0.375rem;
+  padding: 0 0.5rem max(0.875rem, calc(env(safe-area-inset-bottom) + 0.25rem));
+  pointer-events: none;
+}
+.placas > .poste { display: none; }
+.placa-menu {
+  pointer-events: auto;
+  display: flex; flex: 1 1 0; min-width: 0; flex-direction: column; align-items: center; justify-content: center; gap: 0.3rem;
+  height: 3.6rem; border-radius: 0.45rem; font-size: 0.8125rem;
+  background: linear-gradient(115deg, rgb(255 255 255 / 0.14), transparent 38%, rgb(0 0 0 / 0.14)), var(--cor);
+  box-shadow: inset 0 0 0 2px var(--cor), inset 0 0 0 3.5px var(--tinta), 0 4px 12px rgb(0 0 0 / 0.45);
+}
+.placa-menu::after { /* o poste de cada uma, sumindo no chão */
+  content: ""; position: absolute; top: 100%; left: calc(50% - 3px); width: 6px; height: 3rem;
+  background: linear-gradient(90deg, #4c5350, #b4bcb7 42%, #5b625f);
+}
+.placa-menu .icone { width: 1.375rem; height: 1.375rem; }
+.placa-menu .aviso { top: -0.35rem; right: 0.1rem; }
+.placa-menu[aria-pressed="true"] { transform: translateY(-0.5rem); }
+
+/* tela larga ou celular deitado: setas empilhadas num poste só */
+@media (min-width: 1024px), (min-width: 700px) and (max-height: 500px) {
+  .placas {
+    --ponta: 1.15rem;
+    inset-inline: auto; right: var(--recuo, 1rem);
+    flex-direction: column; align-items: flex-end; gap: 0.5rem;
+    padding: 1.25rem 0 1.75rem;
+    transition: right 0.2s;
+  }
+  .placas > .poste { display: block; right: 1.4rem; top: 0; bottom: 0; width: 0.7rem; }
+  .placa-menu {
+    flex: none; flex-direction: row; justify-content: flex-start; gap: 0.6rem;
+    width: 11rem; height: 3rem; padding: 0 0.9rem 0 calc(var(--ponta) + 0.5rem);
+    font-size: 1.125rem; background: none; box-shadow: none; border-radius: 0;
+    filter: drop-shadow(0 3px 5px rgb(0 0 0 / 0.45));
+    isolation: isolate; rotate: var(--torto, 0deg);
+  }
+  .placa-menu:hover { filter: drop-shadow(0 3px 5px rgb(0 0 0 / 0.45)) brightness(1.1); transform: translateX(-0.4rem); }
+  .placa-menu[aria-pressed="true"] { transform: translateX(-0.75rem); }
+  .placa-menu:nth-of-type(1) { --torto: -0.9deg; }
+  .placa-menu:nth-of-type(2) { --torto: 0.7deg; width: 11.75rem; }
+  .placa-menu:nth-of-type(3) { --torto: -0.4deg; width: 10.75rem; }
+  .placa-menu:nth-of-type(4) { --torto: 1deg; width: 11.5rem; }
+  .placa-menu:nth-of-type(5) { --torto: -0.7deg; width: 10rem; }
+  /* chapa recortada em seta, com parafusos e reflexo */
+  .placa-menu::before {
+    content: ""; position: absolute; inset: 0; z-index: -2; height: auto; width: auto;
+    background:
+      radial-gradient(circle at calc(100% - 1.75rem) 22%, rgb(0 0 0 / 0.45) 1.6px, transparent 2.2px),
+      radial-gradient(circle at calc(100% - 1.75rem) 78%, rgb(0 0 0 / 0.45) 1.6px, transparent 2.2px),
+      linear-gradient(115deg, rgb(255 255 255 / 0.16), transparent 38%, rgb(0 0 0 / 0.16)),
+      var(--cor);
+    clip-path: polygon(0 50%, var(--ponta) 0, 100% 0, 100% 100%, var(--ponta) 100%);
+  }
+  /* filete refletivo: o contorno de fora menos o de dentro */
+  .placa-menu::after {
+    top: 3px; right: 3px; bottom: 3px; left: 4px; z-index: -1; width: auto; height: auto;
+    background: var(--tinta);
+    clip-path: polygon(evenodd,
+      0 50%, var(--ponta) 0, 100% 0, 100% 100%, var(--ponta) 100%, 0 50%,
+      2.6px 50%, calc(var(--ponta) + 1px) 2px, calc(100% - 2px) 2px, calc(100% - 2px) calc(100% - 2px), calc(var(--ponta) + 1px) calc(100% - 2px), 2.6px 50%);
+  }
+  .placa-menu .aviso { top: -0.25rem; right: auto; left: 0.55rem; }
+
+  .placas[data-open="true"] > .placa-menu { width: 4rem; padding-right: 0; }
+  .placas[data-open="true"] .nome { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+/* celular deitado: o mesmo poste, mais baixo */
+@media (min-width: 700px) and (max-height: 500px) {
+  .placas { gap: 0.3rem; padding: 0.6rem 0 0.6rem; }
+  .placa-menu { height: 2.35rem; font-size: 1rem; width: 9.25rem !important; }
+  .placa-menu .icone { width: 1.15rem; height: 1.15rem; }
+  .placas[data-open="true"] > .placa-menu { width: 3.5rem !important; }
+}
+
+.pt-safe { padding-top: max(0.5rem, env(safe-area-inset-top)); }
+.pb-safe { padding-bottom: max(0.5rem, env(safe-area-inset-bottom)); }
+
+/* a placa balança uma vez ao chegar, presa nos postes */
+@keyframes placa-chega {
+  0% { transform: rotate(-3deg) translateY(-14px); opacity: 0; }
+  45% { transform: rotate(1.2deg); opacity: 1; }
+  75% { transform: rotate(-0.5deg); }
+  100% { transform: none; }
+}
+.placa-chega { animation: placa-chega 0.9s ease-out both; transform-origin: 50% 0; }
+
+@keyframes abre { from { opacity: 0; transform: translateY(12px); } }
+.abre { animation: abre 0.18s ease-out; }
+
+@keyframes pulse-danger { 50% { opacity: 0.45; } }
 .pulse-danger { animation: pulse-danger 1s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation: none !important; transition: none !important; }
+}

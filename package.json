@@ -1,6 +1,7 @@
 {
   "author": "Willian Muller",
   "dependencies": {
+    "@fontsource-variable/overpass": "^6.0.1",
     "@recast-navigation/core": "0.44.0",
     "@recast-navigation/three": "0.44.0",
     "@tanstack/react-query": "^5.100.10",

@@ -19,10 +19,16 @@ import { threeToSoloNavMesh } from "@recast-navigation/three";
 import { MeshoptSimplifier } from "meshoptimizer";
 import {
   BUILDINGS, DAY_SECS, DESTINATIONS, DISTRICT_COLOR, DISTRICT_OF, NIGHT_SECS, cityTier,
-  noiseLevel, plotPosition, seasonOf, wallMax, weatherOfDay,
+  hordeApproachAngle, noiseLevel, plotPosition, seasonOf, wallMax, weatherOfDay,
   type Building, type GameState,
 } from "./game";
-import { buildFigure, disposeFigure, mergeStaticChildren, poseFigure, rngFrom, type Figure } from "./character";
+import { buildFigure, disposeFigure, poseFigure, rngFrom, type Figure } from "./character";
+import { mergeAcross, mergeStaticChildren } from "./merge";
+import {
+  buildSignTexture, canopyGeometry, facadeBox, facadeTextures, flowerGeometry, grassTuftGeometry, hordeSignTexture, makeCitySign,
+  pineGeometry, raggedDiscMask, snowAmount, windTime, withSnow, withWind,
+} from "./scenery";
+import { freeSpot, steerAround, type Obstacle } from "./movement";
 import { getTextures, pbrMaps, tiled, type PbrKey, type TexSet } from "./textures";
 
 export { plotPosition };
@@ -38,6 +44,8 @@ export interface CamControls {
 
 export const wallRadiusFor = (plots: number) => (plots > 16 ? 20.4 : 15.6);
 const GATE_ANGLE = Math.PI / 2;
+/** Distância angular até o portão (0 = bem na frente dele). */
+const gateGap = (a: number) => Math.abs(Math.atan2(Math.sin(a - GATE_ANGLE), Math.cos(a - GATE_ANGLE)));
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 const seeded = (n: number) => {
@@ -45,8 +53,15 @@ const seeded = (n: number) => {
   return x - Math.floor(x);
 };
 
+// A biblioteca não aguenta dois init() ao mesmo tempo: cada um cria o seu
+// módulo e a memória de um acaba lida pelo outro (o StrictMode faz isso).
+let navInit: Promise<void> | null = null;
+const initNavOnce = () => (navInit ??= initNav());
+
 // ---------- materiais compartilhados ----------
 interface Mats {
+  /** Material criado uma vez por chave e dividido por quem pedir de novo. */
+  own: (key: string, make: () => THREE.MeshStandardMaterial) => THREE.MeshStandardMaterial;
   tex: TexSet;
   stone: THREE.MeshStandardMaterial;
   stoneDark: THREE.MeshStandardMaterial;
@@ -72,6 +87,8 @@ interface Mats {
   /** Cone de luz falsa (volumétrica barata) quente/frio, um material só. */
   volWarm: THREE.ShaderMaterial;
   volCool: THREE.ShaderMaterial;
+  foliage: THREE.MeshStandardMaterial;
+  buildSign: THREE.MeshStandardMaterial;
 }
 
 const VOL_VERT = `
@@ -126,15 +143,25 @@ function makeMats(): Mats {
     m.userData.shared = true;
     return m;
   };
+  const owned = new Map<string, THREE.MeshStandardMaterial>();
   return {
+    own: (key, make) => {
+      let m = owned.get(key);
+      if (!m) {
+        m = make();
+        m.userData.shared = true;
+        owned.set(key, m);
+      }
+      return m;
+    },
     tex,
     stone: std({ map: tiled(tex.stone, 1.6), ...pbrMaps(tex, "stone", 1.6), roughness: 1 }),
     stoneDark: std({ map: tiled(tex.stone, 1.2), ...pbrMaps(tex, "stone", 1.2), color: "#8b9096", roughness: 1 }),
     wood: std({ map: tex.wood, ...pbrMaps(tex, "wood", 1), roughness: 1 }),
     woodDark: std({ map: tex.wood, ...pbrMaps(tex, "wood", 1), color: "#9a7a5c", roughness: 1 }),
     trunk: std({ map: tex.wood, ...pbrMaps(tex, "wood", 1, 1, 0.8), color: "#7d6248", roughness: 1 }),
-    leaf: std({ color: "#4e7a3a", roughness: 1, flatShading: true }),
-    leaf2: std({ color: "#63904a", roughness: 1, flatShading: true }),
+    leaf: std({ color: "#5f7a3a", roughness: 1, flatShading: true }),
+    leaf2: std({ color: "#7f9446", roughness: 1, flatShading: true }),
     window: std({ color: "#2c3e50", roughness: 0.16, metalness: 0.35, emissive: "#ffb45e", emissiveIntensity: 0, envMapIntensity: 0.7 }),
     windowCool: std({ color: "#33465c", roughness: 0.16, metalness: 0.35, emissive: "#bfe0ff", emissiveIntensity: 0, envMapIntensity: 0.7 }),
     windowPurple: std({ color: "#4a3a66", roughness: 0.3, emissive: "#9a5fe8", emissiveIntensity: 0.55 }),
@@ -149,6 +176,8 @@ function makeMats(): Mats {
     concrete: std({ map: tiled(tex.concrete, 1.4), ...pbrMaps(tex, "concrete", 1.4), roughness: 1 }),
     white: std({ color: "#e8e4da", roughness: 0.85 }),
     red: std({ color: "#b03a3a", roughness: 0.8 }),
+    foliage: withWind(std({ color: "#ffffff", roughness: 0.95, vertexColors: true, flatShading: true }), 0.012),
+    buildSign: std({ map: buildSignTexture(), roughness: 0.55, emissive: "#f6c21c", emissiveIntensity: 0.12 }),
     volWarm: makeVolMaterial("#ffc98a"),
     volCool: makeVolMaterial("#c9b8ff"),
   };
@@ -257,10 +286,16 @@ function prism(p: THREE.Group, m: THREE.Material, x: number, y: number, z: numbe
     ];
     const pos: number[] = [];
     const uv: number[] = [];
-    for (const q of quads) {
+    quads.forEach((q, qi) => {
       pos.push(...q);
-      for (let i = 0; i < q.length / 3; i++) uv.push((q[i * 3] ?? 0) + 0.5, (q[i * 3 + 1] ?? 0) + 0.5);
-    }
+      for (let i = 0; i < q.length / 3; i++) {
+        const [x, y, z] = [(q[i * 3] ?? 0) + 0.5, (q[i * 3 + 1] ?? 0) + 0.5, (q[i * 3 + 2] ?? 0) + 0.5];
+        // águas do telhado: fiadas ao longo da cumeeira; empena: de frente
+        if (qi < 2) uv.push(z, y);
+        else if (qi < 4) uv.push(x, y);
+        else uv.push(x, z);
+      }
+    });
     prismGeo = new THREE.BufferGeometry();
     prismGeo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
     prismGeo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
@@ -301,26 +336,27 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
   const def = BUILDINGS[b.type];
   const tex = mats.tex;
   const lvl = 1 + Math.min(1.05, (b.level - 1) * 0.17);
-  const dmg = b.hp < 55 ? (55 - b.hp) / 55 : 0;
+  const dmg = b.hp < 55 ? Math.ceil(((55 - b.hp) / 55) * 4) / 4 : 0; // em degraus, para dividir material
   const darken = (hex: string) => new THREE.Color(hex).multiplyScalar(1 - dmg * 0.38);
   const wallKey: PbrKey = b.type === "hospital" || b.type === "casa" || b.type === "taverna" ? "plaster"
     : b.type === "oficina" || b.type === "gerador" || b.type === "laboratorio" ? "metal"
     : b.type === "muralha" ? "stone" : "wood";
   const wallTex = tex[wallKey];
-  const body = new THREE.MeshStandardMaterial({
+  const body = mats.own(`parede:${b.type}:${dmg}`, () => new THREE.MeshStandardMaterial({
     map: tiled(wallTex, 1.5),
     ...pbrMaps(tex, wallKey, 1.5),
     color: darken(def.color).lerp(new THREE.Color("#ffffff"), wallKey === "plaster" ? 0.12 : 0.48),
     roughness: 1,
     metalness: wallKey === "metal" ? 0.35 : 0.02,
     envMapIntensity: wallKey === "metal" ? 0.6 : 0.25,
-  });
-  const roof = new THREE.MeshStandardMaterial({
+  }));
+  const roof = mats.own(`telhado:${b.type}:${dmg}`, () => new THREE.MeshStandardMaterial({
     map: tiled(tex.roof, 2.2),
     ...pbrMaps(tex, "roof", 2.2),
     color: darken(def.roof).lerp(new THREE.Color("#ffffff"), 0.58),
     roughness: 1,
-  });
+  }));
+  const own = (key: string, opts: THREE.MeshStandardMaterialParameters) => mats.own(key, () => new THREE.MeshStandardMaterial(opts));
   const g = new THREE.Group();
   const pos = plotPosition(b.plot);
   g.position.set(pos.x, 0, pos.z);
@@ -378,7 +414,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
         for (let i = 0; i < 5; i++) {
           const x = -1.5 + i * 0.75, z = 1.2 + row * 0.55;
           cone(g, i % 2 ? mats.leaf : mats.leaf2, x, 0.48, z, 0.27, 0.72, { cast: false });
-          if ((i + row) % 3 === 0) sph(g, new THREE.MeshStandardMaterial({ color: "#d97c2e", roughness: 0.7 }), x + 0.22, 0.3, z + 0.12, 0.15, { cast: false });
+          if ((i + row) % 3 === 0) sph(g, own("abobora", { color: "#d97c2e", roughness: 0.7 }), x + 0.22, 0.3, z + 0.12, 0.15, { cast: false });
         }
       }
       for (let i = 0; i < 5; i++) box(g, mats.woodDark, -1.8 + i * 0.9, 0.42, 2.08, 0.09, 0.84, 0.09);
@@ -422,7 +458,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
       box(g, body, 0, 0.88, -0.95, 2.6, 1.36, 1.6);
       box(g, roof, 0, 1.66, -0.95, 2.85, 0.2, 1.85);
       door(-0.12);
-      const panel = new THREE.MeshStandardMaterial({
+      const panel = own("painel-solar", {
         map: tiled(tex.metal, 2), ...pbrMaps(tex, "metal", 2, 2, 0.4),
         color: "#2a5f9e", roughness: 0.55, metalness: 0.65,
         emissive: "#123a66", emissiveIntensity: 0.35, envMapIntensity: 0.9,
@@ -434,7 +470,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
         box(g, mats.stoneDark, lx + 0.72, 0.55, 1.58, 0.1, 1.1, 0.1);
       }
       if (b.level >= 3) box(g, panel, 0, 2.2, 0.35, 3.5, 0.09, 1.45, { rx: -0.62 });
-      box(g, new THREE.MeshStandardMaterial({ color: "#2e7d4f", roughness: 0.6, metalness: 0.3 }), 1.72, 0.52, -0.6, 0.72, 1.04, 0.92);
+      box(g, own("bateria", { color: "#2e7d4f", roughness: 0.6, metalness: 0.3 }), 1.72, 0.52, -0.6, 0.72, 1.04, 0.92);
       sph(g, mats.lamp, 1.72, 0.9, -0.1, 0.08, { cast: false });
       break;
     }
@@ -464,8 +500,8 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
         }
         for (const px of [-0.88, 0.88]) box(g, mats.woodDark, lx + px, 1.08, 1.32, 0.09, 2.16, 0.09);
         for (let i = 0; i < 4; i++) {
-          const c = new THREE.Color().setHSL(seeded(b.id + i * 3 + lx), 0.68, 0.5);
-          sph(g, new THREE.MeshStandardMaterial({ color: c, roughness: 0.65 }), lx - 0.62 + i * 0.42, 1.36, 0.82, 0.17, { cast: false });
+          const tone = Math.floor(seeded(b.id + i * 3 + lx) * 6);
+          sph(g, own(`fruta:${tone}`, { color: new THREE.Color().setHSL(tone / 6, 0.68, 0.5), roughness: 0.65 }), lx - 0.62 + i * 0.42, 1.36, 0.82, 0.17, { cast: false });
         }
         cyl(g, mats.woodDark, lx + 0.55, 1.34, 0.25, 0.2, 0.16, 0.24, { cast: false }, 10);
       }
@@ -479,7 +515,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
     }
     case "muralha": {
       const h = 3.4 * lvl;
-      const wallBody = new THREE.MeshStandardMaterial({ map: tiled(tex.stone, 2.4), ...pbrMaps(tex, "stone", 2.4), color: darken(def.color), roughness: 1 });
+      const wallBody = mats.own(`bloco:${dmg}`, () => new THREE.MeshStandardMaterial({ map: tiled(tex.stone, 2.4), ...pbrMaps(tex, "stone", 2.4), color: darken(def.color), roughness: 1 }));
       box(g, wallBody, 0, h / 2, 0, 3.7, h, 1.5);
       box(g, roof, 0, h + 0.1, 0, 3.95, 0.24, 1.85);
       for (let i = 0; i < 5; i++) box(g, wallBody, -1.55 + i * 0.78, h + 0.48, 0.45, 0.5, 0.56, 0.44);
@@ -544,7 +580,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
     case "laboratorio": {
       const h = 2.7 * lvl;
       cyl(g, body, 0, h / 2 + 0.2, 0, 1.78, 1.86, h, {}, 22);
-      const dome = sph(g, new THREE.MeshStandardMaterial({
+      const dome = sph(g, own("cupula", {
         color: "#8a76c9", roughness: 0.22, metalness: 0.4, transparent: true, opacity: 0.82,
         emissive: "#4a2f8a", emissiveIntensity: 0.35,
       }), 0, h + 0.28, 0, 1.88);
@@ -571,8 +607,8 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
       prism(g, roof, 0, h + 0.76, -0.3, 4.25, 1.16, 3.05);
       door(0.98);
       windows(0.98, 1.8, 1);
-      const sand = new THREE.MeshStandardMaterial({ color: "#9a8a68", roughness: 1 });
-      const sand2 = new THREE.MeshStandardMaterial({ color: "#8a7a5c", roughness: 1 });
+      const sand = own("saco-claro", { color: "#9a8a68", roughness: 1 });
+      const sand2 = own("saco-escuro", { color: "#8a7a5c", roughness: 1 });
       for (let i = 0; i < 5; i++) {
         const s1 = sph(g, sand, -1.5 + i * 0.75, 0.3, 1.68, 0.38);
         s1.scale.set(1, 0.72, 0.78);
@@ -582,7 +618,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
         }
       }
       cyl(g, mats.woodDark, 1.78, 2.45, 1.22, 0.04, 0.05, 4.9, {}, 8);
-      const flag = box(g, new THREE.MeshStandardMaterial({ color: "#3f6b4f", roughness: 0.85 }), 1.34, 4.55, 1.22, 0.95, 0.58, 0.05);
+      const flag = box(g, own("bandeira", { color: "#3f6b4f", roughness: 0.85 }), 1.34, 4.55, 1.22, 0.95, 0.58, 0.05);
       fx.flags.push(flag);
       crates();
       break;
@@ -608,7 +644,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
     }
   }
   // ---- aparência por nível: o prédio muda de cara a cada faixa ----
-  const districtMat = new THREE.MeshStandardMaterial({
+  const districtMat = own(`faixa:${DISTRICT_OF[b.type]}`, {
     color: DISTRICT_COLOR[DISTRICT_OF[b.type]], roughness: 0.7,
     emissive: DISTRICT_COLOR[DISTRICT_OF[b.type]], emissiveIntensity: 0.18,
   });
@@ -661,7 +697,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
   if (b.level >= 4) {
     if (b.type === "fazenda") {
       // estufa de vidro
-      const glassHouse = box(g, new THREE.MeshStandardMaterial({
+      const glassHouse = box(g, own("estufa", {
         color: "#bfe3d8", roughness: 0.12, metalness: 0.3, transparent: true, opacity: 0.55,
         emissive: "#3a6b58", emissiveIntensity: 0.3,
       }), -1.55, 0.95, -0.9, 1.5, 1.7, 1.9, { cast: false });
@@ -683,7 +719,7 @@ function buildBuilding(b: Building, mats: Mats, fx: BuildingFx): THREE.Group {
       box(g, mats.wood, 0, 5.4 * lvl + 2.45, 1.75, 1.7, 0.12, 0.16, { ry: 0.0 });
     }
     if (b.type === "laboratorio") {
-      const dome2 = sph(g, new THREE.MeshStandardMaterial({
+      const dome2 = sph(g, own("cupula", {
         color: "#8a76c9", roughness: 0.22, metalness: 0.4, transparent: true, opacity: 0.8,
         emissive: "#4a2f8a", emissiveIntensity: 0.4,
       }), 1.85, 1.35, 0.9, 0.95);
@@ -748,6 +784,10 @@ interface EnvRefs {
   pathMat: THREE.MeshStandardMaterial;
   innerMat: THREE.MeshStandardMaterial;
   groundMat: THREE.MeshStandardMaterial;
+  ruinMats: THREE.MeshStandardMaterial[];
+  tufts: THREE.InstancedMesh;
+  tuftCount: number;
+  flowers: THREE.InstancedMesh;
 }
 
 function buildEnvironment(mats: Mats): EnvRefs {
@@ -769,17 +809,33 @@ function buildEnvironment(mats: Mats): EnvRefs {
 
   // chão em camadas: campo, terra da cidade, praça de pedra
   const groundMat = new THREE.MeshStandardMaterial({
-    map: tiled(tex.grass, 46), ...pbrMaps(tex, "grass", 46, 46, 0.5), roughness: 1,
+    map: tiled(tex.grass, 46), ...pbrMaps(tex, "grass", 46, 46, 0.5), roughness: 1, vertexColors: true,
   });
-  const ground = new THREE.Mesh(new THREE.CircleGeometry(190, 48), groundMat);
+  const groundGeo = new THREE.RingGeometry(0.01, 190, 120, 90);
+  {
+    // manchas largas de capim seco e mato escuro quebram a repetição da textura
+    const gp = groundGeo.getAttribute("position");
+    const gc = new Float32Array(gp.count * 3);
+    const lush = new THREE.Color("#ded4a4"), dry = new THREE.Color("#ffdf9c"), dark = new THREE.Color("#a9a67c");
+    const c = new THREE.Color();
+    for (let i = 0; i < gp.count; i++) {
+      const d = density(gp.getX(i) * 0.7, gp.getY(i) * 0.7);
+      const d2 = density(gp.getX(i) * 0.22 + 90, gp.getY(i) * 0.22);
+      c.copy(lush).lerp(dry, clamp((d2 - 0.4) * 3, 0, 1)).lerp(dark, clamp((d - 0.55) * 2.6, 0, 1));
+      c.toArray(gc, i * 3);
+    }
+    groundGeo.setAttribute("color", new THREE.BufferAttribute(gc, 3));
+  }
+  const ground = new THREE.Mesh(groundGeo, groundMat);
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = -0.08;
   ground.receiveShadow = true;
   g.add(ground);
   const innerMat = new THREE.MeshStandardMaterial({
     map: tiled(tex.dirt, 15), ...pbrMaps(tex, "dirt", 15, 15, 0.6), roughness: 1,
+    alphaMap: raggedDiscMask(rnd), transparent: true, depthWrite: false,
   });
-  const inner = new THREE.Mesh(new THREE.CircleGeometry(23.5, 44), innerMat);
+  const inner = new THREE.Mesh(new THREE.CircleGeometry(31, 44), innerMat);
   inner.rotation.x = -Math.PI / 2;
   inner.position.y = -0.03;
   inner.receiveShadow = true;
@@ -796,16 +852,16 @@ function buildEnvironment(mats: Mats): EnvRefs {
   const pathMat = new THREE.MeshStandardMaterial({ map: tiled(tex.dirt, 1, 7), ...pbrMaps(tex, "dirt", 1, 7, 0.6), color: "#d8c4a4", roughness: 1 });
   for (let i = 0; i < 6; i++) {
     const a = 0.35 + (i / 6) * Math.PI * 2;
-    const path = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 17.5), pathMat);
+    const path = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 9.6), pathMat);
     path.rotation.x = -Math.PI / 2;
     path.rotation.z = -a + Math.PI / 2;
-    path.position.set(Math.cos(a) * 10.6, 0.005, Math.sin(a) * 10.6);
+    path.position.set(Math.cos(a) * 9.2, 0.005, Math.sin(a) * 9.2);
     path.receiveShadow = true;
     g.add(path);
   }
   // estrada de asfalto rachado saindo do portão
   const roadMat = new THREE.MeshStandardMaterial({
-    map: tiled(tex.asphalt, 1.4, 12), ...pbrMaps(tex, "asphalt", 1.4, 12, 0.7),
+    map: tiled(tex.asphalt, 1, 9), ...pbrMaps(tex, "asphalt", 1, 9, 0.35),
     roughness: 1, envMapIntensity: 0.55,
   });
   const road = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 46), roadMat);
@@ -813,7 +869,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
   road.position.set(0, 0.0, 40);
   road.receiveShadow = true;
   g.add(road);
-  const dashMat = new THREE.MeshStandardMaterial({ color: "#cbb96a", roughness: 0.9 });
+  const dashMat = new THREE.MeshStandardMaterial({ color: "#d9b83a", roughness: 0.9 });
   for (let i = 0; i < 9; i++) {
     const dash = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 1.9), dashMat);
     dash.rotation.x = -Math.PI / 2;
@@ -856,7 +912,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
   // Uma malha instanciada só; brilho/opacidade seguem chuva e noite.
   const puddleMat = new THREE.MeshStandardMaterial({
     color: "#1a2836", roughness: 0.05, metalness: 0.1,
-    transparent: true, opacity: 0.1, envMapIntensity: 1.5,
+    transparent: true, opacity: 0.1, envMapIntensity: 0.4,
     emissive: "#0e1a28", emissiveIntensity: 0.35, depthWrite: false,
   });
   const puddleSpots: [number, number, number, number][] = [];
@@ -967,44 +1023,53 @@ function buildEnvironment(mats: Mats): EnvRefs {
     m.rotation.y = rnd() * Math.PI;
     cone(g, snowMat, x, h - h * 0.17 - 1.5, z, rad * 0.34, h * 0.36, { cast: false, receive: false }, 7).rotation.y = m.rotation.y;
   }
-  // ruínas da cidade antiga ao longe
-  for (let i = 0; i < 16; i++) {
-    const a = (i / 16) * Math.PI * 2 + rnd() * 0.3;
-    const r = 54 + rnd() * 34;
-    const x = Math.cos(a) * r, z = Math.sin(a) * r;
-    const w = 6 + rnd() * 8, h = 6 + density(x, z) * 15 + rnd() * 6, ry = rnd() * Math.PI;
-    const ruin = new THREE.Group();
-    ruin.position.set(x, 0, z);
-    ruin.rotation.y = ry;
-    const tone = 0.72 + rnd() * 0.4;
-    const ruinMat = new THREE.MeshStandardMaterial({
-      map: tiled(tex.concrete, 2), ...pbrMaps(tex, "concrete", 2),
-      color: new THREE.Color("#9aa0a6").multiplyScalar(tone), roughness: 1,
-    });
-    box(ruin, ruinMat, 0, h / 2, 0, w, h, w * 0.8, { cast: false, rz: (rnd() - 0.5) * 0.045 });
-    box(ruin, ruinMat, w * 0.22, h + h * 0.13, 0, w * 0.45, h * 0.28, w * 0.6, { cast: false });
-    const darkWin = new THREE.MeshStandardMaterial({ color: "#1d2126", roughness: 0.6 });
-    for (let wy = 0; wy < 4; wy++) {
-      for (let wx = 0; wx < 3; wx++) {
-        if (rnd() < 0.35) continue;
-        const lit = rnd() > 0.86;
-        box(ruin, lit ? mats.window : darkWin, -w * 0.3 + wx * w * 0.3, 2.2 + wy * (h / 4.2), w * 0.41, w * 0.16, 1.15, 0.12, { cast: false, receive: false });
+  // ruínas da cidade antiga: prédios com o topo desmoronado, em três anéis
+  const facade = facadeTextures(rnd);
+  const ruinMats = ["#b9b2a4", "#9fa3a1", "#c0a88c"].map((color) => new THREE.MeshStandardMaterial({
+    map: facade.map, emissiveMap: facade.lit, emissive: "#ffb765", emissiveIntensity: 0, color, roughness: 1,
+  }));
+  {
+    const ruins = new THREE.Group();
+    const addRuin = (x: number, z: number, w: number, d: number, h: number, ry: number) => {
+      const mat = ruinMats[Math.floor(rnd() * ruinMats.length)]!;
+      const shift = Math.floor(rnd() * 4);
+      const piece = (lx: number, lz: number, y: number, sw: number, sh: number, sd: number, tilt = 0) => {
+        const m = new THREE.Mesh(facadeBox(sw, sh, sd, 2.1, shift), mat);
+        put(ruins, m, x + lx * Math.cos(ry) + lz * Math.sin(ry), y + sh / 2, z - lx * Math.sin(ry) + lz * Math.cos(ry), { ry, rz: tilt, cast: false, receive: false });
+      };
+      piece(0, 0, -0.2, w, h, d);
+      const cols = 3;
+      for (let i = 0; i < cols; i++) { // andares que sobraram em cima
+        const extra = Math.round(rnd() * 3) * 3 * (0.5 + h / 40);
+        if (extra > 0) piece((i - 1) * (w / cols), (rnd() - 0.5) * d * 0.2, h - 0.2, w / cols, extra, d * (0.55 + rnd() * 0.4), (rnd() - 0.5) * 0.05);
       }
-    }
-    mergeStaticChildren(ruin);
-    g.add(ruin);
+    };
+    const ring = (n: number, rMin: number, rMax: number, hMin: number, hMax: number) => {
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2 + rnd() * 0.3;
+        const r = rMin + rnd() * (rMax - rMin);
+        const x = Math.cos(a) * r, z = Math.sin(a) * r;
+        if (z > 0 && Math.abs(x) < 9) continue; // a estrada continua livre
+        addRuin(x, z, 7 + rnd() * 6, 6 + rnd() * 5, hMin + density(x, z) * (hMax - hMin), Math.round(rnd() * 3) * 0.4 + a);
+      }
+    };
+    ring(13, 60, 76, 3, 13);
+    ring(20, 82, 102, 8, 26);
+    ring(24, 106, 128, 14, 42);
+    mergeStaticChildren(ruins);
+    g.add(ruins);
   }
 
   // árvores (instanciadas): troncos, copas em 3 camadas e galhos mortos
   const treeSpots: { x: number; z: number; s: number; dead: boolean; rot: number }[] = [];
+  const trunkTint = new THREE.Color("#a3907a");
   for (let i = 0; i < 190 && treeSpots.length < 112; i++) {
     const a = rnd() * Math.PI * 2;
-    const r = 25 + rnd() * 44;
-    const gateDist = Math.abs(((a - GATE_ANGLE + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-    if (gateDist > Math.PI - 0.16 && r < 46) continue;
+    const r = 29 + rnd() * 40;
+    if (gateGap(a) < 0.16) continue; // a estrada fica livre
     const x = Math.cos(a) * r, z = Math.sin(a) * r;
     if (rnd() > 0.3 + density(x, z) * 0.85) continue; // mata onde o ruído manda
-    treeSpots.push({ x, z, s: 0.85 + rnd() * 1.15, dead: rnd() < 0.42, rot: rnd() * Math.PI * 2 });
+    treeSpots.push({ x, z, s: 0.85 + rnd() * 1.15, dead: rnd() < 0.24, rot: rnd() * Math.PI * 2 });
   }
   const alive = treeSpots.filter((t) => !t.dead);
   const dead = treeSpots.filter((t) => t.dead);
@@ -1015,30 +1080,34 @@ function buildEnvironment(mats: Mats): EnvRefs {
     dummy.scale.setScalar(t.s);
     dummy.updateMatrix();
     trunks.setMatrixAt(i, dummy.matrix);
+    trunks.setColorAt(i, trunkTint);
   });
   trunks.castShadow = true;
   g.add(trunks);
-  const canopyGeo = new THREE.IcosahedronGeometry(1.35, 1);
-  const canopyFarGeo = new THREE.IcosahedronGeometry(1.42, 0);
-  const canopyLayers: [number, number, number, THREE.Material][] = [
-    [0, 3.35, 0, mats.leaf],
-    [0.85, 2.7, 0.42, mats.leaf2],
-    [-0.82, 2.85, -0.45, mats.leaf],
+  const oakBlobs: [number, number, number, number][] = [
+    [0, 3.5, 0, 1.4], [0.95, 2.85, 0.45, 1.05], [-0.9, 2.95, -0.5, 1.1], [0.15, 2.8, -1.0, 0.95], [-0.25, 3.0, 1.0, 0.95],
   ];
-  const nearTrees = alive.filter((t) => Math.hypot(t.x, t.z) < 42);
-  const farTrees = alive.filter((t) => Math.hypot(t.x, t.z) >= 42);
-  for (const [ox, oy, oz, material] of canopyLayers) {
-    for (const [trees, geo] of [[nearTrees, canopyGeo], [farTrees, canopyFarGeo]] as const) {
+  const leafTones = ["#a3b45c", "#8da552", "#b8b95a", "#7f9a55", "#d0a94a"].map((c) => new THREE.Color(c));
+  const pineTones = ["#7fa069", "#6d9064", "#92a86c"].map((c) => new THREE.Color(c));
+  const species: [(t: { rot: number }) => boolean, (far: boolean) => THREE.BufferGeometry, THREE.Color[]][] = [
+    [(t) => t.rot >= 2.4, (far) => canopyGeometry(far ? oakBlobs.slice(0, 3) : oakBlobs, far ? 1 : 2), leafTones],
+    [(t) => t.rot < 2.4, (far) => pineGeometry(far ? 7 : 11), pineTones],
+  ];
+  for (const [is, makeGeo, tones] of species) {
+    for (const far of [false, true]) {
+      const trees = alive.filter((t) => is(t) && (Math.hypot(t.x, t.z) >= 42) === far);
       if (!trees.length) continue;
-      const inst = new THREE.InstancedMesh(geo, material, trees.length);
+      const inst = new THREE.InstancedMesh(makeGeo(far), mats.foliage, trees.length);
       trees.forEach((t, i) => {
-        dummy.position.set(t.x + ox * t.s, oy * t.s, t.z + oz * t.s);
-        dummy.rotation.set(0, t.rot + ox, 0);
-        dummy.scale.set(t.s, t.s * 0.92, t.s);
+        dummy.position.set(t.x, 0, t.z);
+        dummy.rotation.set(0, t.rot * 2.6, 0);
+        dummy.scale.set(t.s, t.s * (0.94 + seeded(i) * 0.2), t.s);
         dummy.updateMatrix();
         inst.setMatrixAt(i, dummy.matrix);
+        inst.setColorAt(i, tones[Math.floor(seeded(i * 3.3) * tones.length)] ?? tones[0]!);
       });
       inst.castShadow = true;
+      inst.receiveShadow = true;
       inst.frustumCulled = false;
       g.add(inst);
     }
@@ -1048,7 +1117,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
     for (let br = 0; br < 3; br++) {
       const ba = rnd() * Math.PI * 2;
       dummy.position.set(t.x + Math.cos(ba) * 0.62 * t.s, (2.7 + br * 0.4) * t.s, t.z + Math.sin(ba) * 0.62 * t.s);
-      dummy.rotation.set(-Math.sin(ba) * 0.9, 0, Math.cos(ba) * 0.9);
+      dummy.rotation.set(Math.sin(ba) * 0.9, 0, -Math.cos(ba) * 0.9);
       dummy.scale.setScalar(t.s);
       dummy.updateMatrix();
       branches.setMatrixAt(i * 3 + br, dummy.matrix);
@@ -1072,39 +1141,49 @@ function buildEnvironment(mats: Mats): EnvRefs {
   rocks.castShadow = true;
   rocks.receiveShadow = true;
   g.add(rocks);
-  const tufts = new THREE.InstancedMesh(new THREE.ConeGeometry(0.3, 0.62, 6), mats.leaf2, 520);
+  const tufts = new THREE.InstancedMesh(
+    grassTuftGeometry(rnd),
+    withWind(new THREE.MeshStandardMaterial({ roughness: 1, vertexColors: true, side: THREE.DoubleSide }), 0.09),
+    2000,
+  );
+  const tuftTones = ["#8fa04e", "#a8a452", "#7b9146", "#c2ae62"].map((c) => new THREE.Color(c));
   let tuftCount = 0;
-  for (let tries = 0; tries < 1600 && tuftCount < 520; tries++) {
+  for (let tries = 0; tries < 9000 && tuftCount < 2000; tries++) {
     const a = rnd() * Math.PI * 2;
-    const r = 4.8 + Math.pow(rnd(), 0.72) * 52;
+    const r = 5.4 + Math.pow(rnd(), 0.62) * 50;
     const tx = Math.cos(a) * r, tz = Math.sin(a) * r;
-    if (r > 23 && rnd() > 0.2 + density(tx, tz) * 0.95) continue;
+    if (r < 23 ? rnd() > 0.16 : rnd() > density(tx * 1.6, tz * 1.6) * 1.25) continue;
+    if (Math.abs(tx) < 2.9 && tz > 14) continue; // nada de capim no asfalto
     const i = tuftCount++;
-    dummy.position.set(tx, 0.26, tz);
+    dummy.position.set(tx, -0.05, tz);
     dummy.rotation.set((rnd() - 0.5) * 0.3, rnd() * Math.PI, (rnd() - 0.5) * 0.3);
-    const s = 0.42 + rnd() * 0.62;
+    const s = r < 23 ? 0.45 + rnd() * 0.35 : 0.8 + rnd() * 0.75;
     dummy.scale.set(s, s, s);
     dummy.updateMatrix();
     tufts.setMatrixAt(i, dummy.matrix);
+    tufts.setColorAt(i, tuftTones[Math.floor(rnd() * tuftTones.length)] ?? tuftTones[0]!);
   }
   tufts.count = tuftCount;
   tufts.frustumCulled = false;
   tufts.receiveShadow = true;
   g.add(tufts);
-  const flowerMat = new THREE.MeshStandardMaterial({ color: "#e8b4d8", roughness: 0.8, emissive: "#6b3a58", emissiveIntensity: 0.25 });
-  const flowers = new THREE.InstancedMesh(new THREE.SphereGeometry(0.09, 8, 6), flowerMat, 130);
+  const flowerTones = ["#f4f0e2", "#f2d36b", "#e6a9c4", "#b9a5e0"].map((c) => new THREE.Color(c));
+  const flowers = new THREE.InstancedMesh(
+    flowerGeometry(), withWind(new THREE.MeshStandardMaterial({ roughness: 0.8, vertexColors: true, flatShading: true }), 0.06), 240,
+  );
   let flowerCount = 0;
-  for (let tries = 0; tries < 500 && flowerCount < 130; tries++) {
+  for (let tries = 0; tries < 2400 && flowerCount < 240; tries++) { // moitas floridas no capim
     const a = rnd() * Math.PI * 2;
-    const r = 5 + Math.pow(rnd(), 0.8) * 34;
+    const r = 25 + Math.pow(rnd(), 0.8) * 26;
     const fx = Math.cos(a) * r, fz = Math.sin(a) * r;
-    if (rnd() > 0.15 + density(fx + 40, fz - 25) * 1.0) continue;
+    if (density(fx * 1.8 + 40, fz * 1.8 - 25) < 0.6 || (Math.abs(fx) < 3.2 && fz > 14)) continue;
     const i = flowerCount++;
-    dummy.position.set(fx, 0.34, fz);
-    dummy.rotation.set(0, 0, 0);
-    dummy.scale.setScalar(0.7 + rnd() * 0.9);
+    dummy.position.set(fx, -0.06, fz);
+    dummy.rotation.set((rnd() - 0.5) * 0.3, rnd() * Math.PI, (rnd() - 0.5) * 0.3);
+    dummy.scale.setScalar(1.2 + rnd() * 0.9);
     dummy.updateMatrix();
     flowers.setMatrixAt(i, dummy.matrix);
+    flowers.setColorAt(i, flowerTones[Math.floor(density(fx * 0.5, fz * 0.5 + 60) * 12) % 4]!);
   }
   flowers.count = flowerCount;
   flowers.frustumCulled = false;
@@ -1122,7 +1201,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
     box(car, mats.metal, 0, 0.34, 2.12, 1.86, 0.3, 0.14);
     box(car, mats.metal, 0, 0.34, -2.12, 1.86, 0.3, 0.14);
     for (const [wx, wz] of [[-0.86, 1.38], [0.86, 1.38], [-0.86, -1.38], [0.86, -1.38]] as const) {
-      cyl(car, new THREE.MeshStandardMaterial({ color: "#181a1c", roughness: 0.95 }), wx, 0.37, wz, 0.37, 0.37, 0.26, { rz: Math.PI / 2 }, 16);
+      cyl(car, mats.own("pneu", () => new THREE.MeshStandardMaterial({ color: "#181a1c", roughness: 0.95 })), wx, 0.37, wz, 0.37, 0.37, 0.26, { rz: Math.PI / 2 }, 16);
       cyl(car, mats.metal, wx, 0.37, wz, 0.17, 0.17, 0.28, { rz: Math.PI / 2, cast: false }, 12);
     }
     mergeStaticChildren(car);
@@ -1166,7 +1245,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
       return inst;
     };
     // escombros de concreto
-    const rubble = addInstanced(new THREE.DodecahedronGeometry(0.42, 0), rubbleMat, scatter(150, 23.5, 64), (sp) => {
+    const rubble = addInstanced(new THREE.DodecahedronGeometry(0.42, 0), rubbleMat, scatter(90, 25, 64), (sp) => {
       dummy.position.set(sp.x, 0.14 * sp.s, sp.z);
       dummy.rotation.set(rnd() * 0.6, sp.rot, rnd() * 0.6);
       dummy.scale.set(sp.s, sp.s * 0.55, sp.s * 0.85);
@@ -1176,19 +1255,19 @@ function buildEnvironment(mats: Mats): EnvRefs {
       for (let i = 0; i < rubble.count; i++) rubble.setColorAt(i, tones[i % tones.length] ?? tones[0]!);
     }
     // lajes quebradas tombadas
-    addInstanced(new THREE.BoxGeometry(1.7, 0.16, 1.15), rubbleMat, scatter(46, 24, 58), (sp) => {
+    addInstanced(new THREE.BoxGeometry(1.7, 0.16, 1.15), rubbleMat, scatter(26, 27, 60), (sp) => {
       dummy.position.set(sp.x, 0.16 * sp.s, sp.z);
       dummy.rotation.set((rnd() - 0.5) * 0.5, sp.rot, (rnd() - 0.5) * 0.5);
       dummy.scale.setScalar(sp.s);
     });
     // caixas de madeira abandonadas
-    addInstanced(new THREE.BoxGeometry(0.78, 0.78, 0.78), mats.wood, scatter(38, 23.5, 52), (sp) => {
+    addInstanced(new THREE.BoxGeometry(0.78, 0.78, 0.78), mats.wood, scatter(16, 24, 46), (sp) => {
       dummy.position.set(sp.x, 0.39 * sp.s, sp.z);
       dummy.rotation.set(0, sp.rot, rnd() < 0.25 ? 0.5 : 0);
       dummy.scale.setScalar(sp.s);
     });
     // barris enferrujados
-    const barrels = addInstanced(new THREE.CylinderGeometry(0.34, 0.34, 0.92, 12), mats.metal, scatter(42, 23.5, 55), (sp) => {
+    const barrels = addInstanced(new THREE.CylinderGeometry(0.34, 0.34, 0.92, 12), mats.metal, scatter(20, 24, 50), (sp) => {
       const fallen = rnd() < 0.35;
       dummy.position.set(sp.x, fallen ? 0.34 * sp.s : 0.46 * sp.s, sp.z);
       dummy.rotation.set(fallen ? Math.PI / 2 : 0, sp.rot, 0);
@@ -1199,7 +1278,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
       for (let i = 0; i < barrels.count; i++) barrels.setColorAt(i, tones[Math.floor(rnd() * tones.length)] ?? tones[0]!);
     }
     // tábuas e vigas caídas
-    addInstanced(new THREE.BoxGeometry(2.3, 0.09, 0.34), mats.woodDark, scatter(64, 23, 60), (sp) => {
+    addInstanced(new THREE.BoxGeometry(2.3, 0.09, 0.34), mats.woodDark, scatter(26, 25, 60), (sp) => {
       dummy.position.set(sp.x, 0.07, sp.z);
       dummy.rotation.set((rnd() - 0.5) * 0.24, sp.rot, (rnd() - 0.5) * 0.24);
       dummy.scale.set(sp.s, 1, sp.s);
@@ -1276,7 +1355,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
   // nuvens fofas (sprites que derivam)
   for (let i = 0; i < 11; i++) {
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: tex.smoke, color: "#f4f7f9", transparent: true, opacity: 0.55, depthWrite: false,
+      map: tex.smoke, color: "#f4f7f9", transparent: true, opacity: 0.55, depthWrite: false, fog: false,
     }));
     sp.position.set(-105 + rnd() * 210, 36 + rnd() * 18, -105 + rnd() * 210);
     sp.scale.set(34 + rnd() * 30, 11 + rnd() * 7, 1);
@@ -1284,7 +1363,14 @@ function buildEnvironment(mats: Mats): EnvRefs {
     clouds.push(sp);
     g.add(sp);
   }
-  return { group: g, clouds, torchGlows, wellWater, plazaGlow, cones, mist, puddles, puddleMat, streaks, streakMat, roadMat, plazaMat, pathMat, innerMat, groundMat };
+  for (const [mat, cover] of [[innerMat, 0.3], [pathMat, 0.12], [roadMat, 0.35], [plazaMat, 0.15], [puddleMat, 0]] as const) {
+    withSnow(new THREE.Mesh(undefined, mat), cover);
+  }
+  mergeAcross(g);
+  withSnow(tufts, 0.4);
+  withSnow(ground, 0.9);
+  withSnow(g);
+  return { group: g, flowers, clouds, torchGlows, wellWater, plazaGlow, cones, mist, puddles, puddleMat, streaks, streakMat, roadMat, plazaMat, pathMat, innerMat, groundMat, ruinMats, tufts, tuftCount };
 }
 
 // muralha perimetral + portão (reconstruída quando muda nível/integridade)
@@ -1306,9 +1392,8 @@ function buildWall(mats: Mats, wallH: number, wallPct: number, glows: THREE.Spri
   let crenCount = 0, stakeCount = 0;
   for (let i = 0; i < segs; i++) {
     const a = (i / segs) * Math.PI * 2;
-    const gateDist = Math.abs(((a - GATE_ANGLE + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
     const x = Math.cos(a) * baseR, z = Math.sin(a) * baseR;
-    if (gateDist > Math.PI - 0.125) {
+    if (gateGap(a) < 0.125) {
       dummy.position.set(0, -10, 0); dummy.scale.setScalar(0.001); dummy.rotation.set(0, 0, 0);
       dummy.updateMatrix();
       segMesh.setMatrixAt(i, dummy.matrix);
@@ -1360,13 +1445,18 @@ function buildWall(mats: Mats, wallH: number, wallPct: number, glows: THREE.Spri
   return g;
 }
 
-function buildGate(mats: Mats, glows: THREE.Sprite[], cones: THREE.Mesh[]): { group: THREE.Group; doorL: THREE.Group; doorR: THREE.Group } {
+function buildGate(mats: Mats, glows: THREE.Sprite[], cones: THREE.Mesh[]): {
+  group: THREE.Group; doorL: THREE.Group; doorR: THREE.Group; sign: ReturnType<typeof makeCitySign>; signMat: THREE.MeshStandardMaterial;
+} {
   const g = new THREE.Group();
   box(g, mats.woodDark, -1.95, 2.2, 0, 0.68, 4.4, 0.9);
   box(g, mats.woodDark, 1.95, 2.2, 0, 0.68, 4.4, 0.9);
+  for (const sx of [-1, 1]) { // blocos de pedra que encostam a muralha no portão
+    box(g, mats.stone, sx * 3.1, 1.6, 0, 1.8, 3.2, 1.0);
+    box(g, mats.stoneDark, sx * 3.1, 3.3, 0, 2.0, 0.24, 1.2);
+  }
   box(g, mats.wood, 0, 4.55, 0, 4.85, 0.58, 0.74);
-  box(g, mats.woodDark, 0, 5.18, 0, 3.35, 0.66, 0.18);
-  box(g, mats.amber, 0, 5.18, 0.13, 2.6, 0.42, 0.06, { cast: false });
+  for (const sx of [-1, 1]) box(g, mats.metal, sx * 1.7, 5.5, 0, 0.12, 1.7, 0.06);
   for (const sx of [-1, 1]) {
     sph(g, mats.flame, sx * 1.95, 4.78, 0.34, 0.17, { cast: false });
     const glow = glowSprite(mats.tex, "#ff9a3c", 2.1, 0);
@@ -1388,7 +1478,76 @@ function buildGate(mats: Mats, glows: THREE.Sprite[], cones: THREE.Mesh[]): { gr
   const doorR = mkDoor(1);
   mergeStaticChildren(g);
   for (const sx of [-1, 1]) cones.push(lightCone(g, mats, sx * 1.95, 4.78, 0.4, 2.1, 4.78));
-  return { group: g, doorL, doorR };
+  // placa de limite de município, com a população que a cidade tem agora
+  const sign = makeCitySign();
+  const signMat = new THREE.MeshStandardMaterial({ map: sign.texture, emissiveMap: sign.texture, emissive: "#ffffff", emissiveIntensity: 0.1, roughness: 0.5 });
+  box(g, mats.metal, 0, 5.72, 0, 4.7, 1.4, 0.08);
+  for (const side of [1, -1]) {
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 1.35), signMat);
+    put(g, face, 0, 5.72, side * 0.06, { ry: side > 0 ? 0 : Math.PI, cast: false });
+  }
+  return { group: g, doorL, doorR, sign, signMat };
+}
+
+// ---------- miniaturas dos prédios para a interface ----------
+let thumbCtx: { renderer: THREE.WebGLRenderer; mats: Mats; env: THREE.Texture } | null = null;
+let thumbFailed = false;
+const thumbCache = new Map<string, string>();
+
+const thumbKey = (type: Building["type"], level: number) => `${type}:${Math.min(level, 8)}`;
+export const cachedBuildingThumb = (type: Building["type"], level = 1) => thumbCache.get(thumbKey(type, level)) ?? null;
+
+/** Foto do prédio real do jogo, no nível pedido (gerada uma vez e guardada). */
+export function buildingThumb(type: Building["type"], level = 1): string | null {
+  const look = Math.min(level, 8);
+  const key = thumbKey(type, level);
+  const hit = thumbCache.get(key);
+  if (hit) return hit;
+  if (thumbFailed) return null;
+  try {
+    if (!thumbCtx) {
+      const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+      renderer.setSize(224, 192);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.15;
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const env = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmrem.dispose();
+      thumbCtx = { renderer, mats: makeMats(), env };
+    }
+    const { renderer, mats, env } = thumbCtx;
+    const scene = new THREE.Scene();
+    scene.environment = env;
+    scene.environmentIntensity = 0.5;
+    const model = buildBuilding({ id: 7, type, level: look, plot: 0, hp: 100 }, mats, { spinners: [], flags: [], glows: [], cones: [] });
+    model.position.set(0, 0, 0);
+    model.rotation.y = 0;
+    model.traverse((o) => { if (o instanceof THREE.Sprite || (o instanceof THREE.Mesh && o.geometry === volConeGeo)) o.visible = false; });
+    scene.add(model);
+    const sun = new THREE.DirectionalLight("#fff1d6", 3);
+    sun.position.set(6, 9, 7);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.normalBias = 0.05;
+    Object.assign(sun.shadow.camera, { left: -6, right: 6, top: 8, bottom: -6 });
+    scene.add(sun, new THREE.HemisphereLight("#cfe0ea", "#6d5f43", 1));
+    const bounds = new THREE.Box3();
+    model.traverse((o) => { if (o instanceof THREE.Mesh && o.visible) bounds.expandByObject(o); });
+    const size = bounds.getBoundingSphere(new THREE.Sphere());
+    const camera = new THREE.PerspectiveCamera(26, 224 / 192, 0.1, 80);
+    camera.position.copy(size.center).add(new THREE.Vector3(0.62, 0.5, 1).normalize().multiplyScalar(size.radius * 4.1));
+    camera.lookAt(size.center);
+    renderer.render(scene, camera);
+    const url = renderer.domElement.toDataURL("image/png");
+    thumbCache.set(key, url);
+    disposeGroup(model);
+    return url;
+  } catch {
+    thumbFailed = true;
+    return null;
+  }
 }
 
 // ---------- agentes, zumbis, partículas ----------
@@ -1445,17 +1604,40 @@ uniform vec3 uHorizon;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform float uNight;
+uniform float uTime;
+uniform float uCover;
+uniform float uClouds;
 varying vec3 vDir;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 5; i++) { v += a * vnoise(p); p = p * 2.03 + 17.0; a *= 0.5; }
+  return v;
+}
 void main() {
   float h = clamp(vDir.y, -0.08, 1.0);
   vec3 col = mix(uHorizon, uTop, pow(max(h, 0.0), 0.62));
   float sunAmt = pow(max(dot(normalize(vDir), normalize(uSunDir)), 0.0), 90.0);
   float halo = pow(max(dot(normalize(vDir), normalize(uSunDir)), 0.0), 6.0);
   col += uSunColor * (sunAmt * 1.6 + halo * 0.32) * (1.0 - uNight * 0.85);
+  if (uClouds > 0.5 && vDir.y > 0.01) {
+    vec2 p = vDir.xz / (vDir.y + 0.16) * 1.15 + uTime * 0.006;
+    float d = fbm(p);
+    float mask = smoothstep(0.52 - uCover * 0.24, 0.8 - uCover * 0.1, d) * smoothstep(0.01, 0.16, vDir.y);
+    float shade = smoothstep(0.35, 0.9, fbm(p + normalize(uSunDir.xz + 0.001) * 0.18));
+    vec3 cloud = mix(mix(uHorizon, vec3(1.0), 0.45) + uSunColor * halo * 0.5, mix(uTop, uHorizon, 0.45) * 0.8, shade);
+    cloud *= 1.0 - uNight * 0.72;
+    col = mix(col, cloud, mask * 0.85);
+  }
   gl_FragColor = vec4(col, 1.0);
 }`;
 
-export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor, controlsRef, onShoot, quality = "auto" }: {
+export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor, controlsRef, onShoot, quality = "auto", cinematic = false, inset }: {
   stateRef: MutableRefObject<GameState | null>;
   selectedPlot: number | null;
   onSelectPlot: (plot: number | null) => void;
@@ -1463,6 +1645,10 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
   controlsRef: MutableRefObject<CamControls | null>;
   onShoot?: () => void;
   quality?: GraphicsQuality;
+  /** Tela inicial: câmera baixa no portão, ao entardecer. */
+  cinematic?: boolean;
+  /** Área coberta pela interface (px): a cidade se centraliza no que sobra. */
+  inset?: { left: number; right: number; bottom: number };
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [glError, setGlError] = useState<string | null>(null);
@@ -1476,6 +1662,10 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
   onShootRef.current = onShoot;
   const qualityRef = useRef(quality);
   qualityRef.current = quality;
+  const cinematicRef = useRef(cinematic);
+  cinematicRef.current = cinematic;
+  const insetRef = useRef(inset);
+  insetRef.current = inset;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1489,13 +1679,13 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     }
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     const scene = new THREE.Scene();
     scene.fog = new THREE.Fog("#c9bd9d", 58, 175);
-    const camera = new THREE.PerspectiveCamera(55, 1, 0.5, 460);
+    const camera = new THREE.PerspectiveCamera(38, 1, 1, 460);
     const mats = makeMats();
     const tex = mats.tex;
 
@@ -1506,6 +1696,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       uSunDir: { value: new THREE.Vector3(0.4, 0.7, 0.35) },
       uSunColor: { value: new THREE.Color("#ffd9a0") },
       uNight: { value: 0 },
+      uTime: { value: 0 },
+      uCover: { value: 0 },
+      uClouds: { value: 1 },
     };
     const sky = new THREE.Mesh(
       new THREE.SphereGeometry(215, 28, 16),
@@ -1566,11 +1759,13 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     const gateLight = new THREE.PointLight("#ff9a3c", 0, 17, 1.7);
     scene.add(gateLight);
 
+    let bounceTex: THREE.Texture | null = null;
     const env = buildEnvironment(mats);
     scene.add(env.group);
     try {
       const pmrem = new THREE.PMREMGenerator(renderer);
       const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      bounceTex = envTex; // luz rebatida: sombra deixa de ser preta
       for (const m of [mats.metal, mats.glass, mats.window, mats.windowCool, env.puddleMat, env.roadMat]) {
         m.envMap = envTex;
         m.needsUpdate = true;
@@ -1585,7 +1780,14 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     let wallSig = "";
     const gate = buildGate(mats, wallGlows, wallCones);
     scene.add(gate.group);
+    withSnow(gate.group);
     let gateOpen = 0.85;
+    // placa de advertência fincada no lado por onde a horda da noite vai chegar
+    const hordeSign = new THREE.Group();
+    const hordeMat = new THREE.MeshStandardMaterial({ map: hordeSignTexture(), roughness: 0.55, emissive: "#f6c21c", emissiveIntensity: 0.12 });
+    cyl(hordeSign, mats.metal, 0, 1.15, 0, 0.06, 0.06, 2.3, {}, 8);
+    box(hordeSign, hordeMat, 0, 2.75, 0, 1.45, 1.45, 0.06, { rz: Math.PI / 4 });
+    scene.add(hordeSign);
 
     // terrenos, marcadores e seleção
     const plotsGroup = new THREE.Group();
@@ -1603,7 +1805,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     const selBeam = new THREE.Mesh(
       new THREE.CylinderGeometry(2.7, 2.95, 7.5, 28, 1, true),
       new THREE.MeshBasicMaterial({
-        color: "#f5b942", transparent: true, opacity: 0.07,
+        color: "#f5b942", transparent: true, opacity: 0.035,
         blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
       }),
     );
@@ -1643,6 +1845,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     const innerTrees = new THREE.Group();
     scene.add(innerTrees);
     let innerTreesSig = "";
+    const innerLeaf = mats.foliage.clone();
+    innerLeaf.color.set("#86a04c");
+    innerLeaf.userData.shared = true;
 
     // partículas (fumaça, impactos, poeira)
     const MAXP = 640;
@@ -1841,7 +2046,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
 
     // pós-processamento: bloom suave + correção de cor cinematográfica
     // (saturação/contraste/temperatura por fase, clima e estação, vinheta leve)
-    const composer = new EffectComposer(renderer);
+    const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(4, 4, {
+      type: THREE.HalfFloatType, samples: window.devicePixelRatio >= 2 ? 2 : 4, // sem isto o pós-processamento perde o antisserrilhado
+    }));
     composer.addPass(new RenderPass(scene, camera));
     const bloom = new UnrealBloomPass(new THREE.Vector2(640, 480), 0.5, 0.65, 0.82);
     composer.addPass(bloom);
@@ -1871,7 +2078,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           vec3 col = tex.rgb * uTint;
           float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
           col = mix(vec3(lum), col, uSaturation);
-          col = (col - 0.18) * uContrast + 0.18;
+          col = max((col - 0.18) * uContrast + 0.18, col * 0.5);
           float d = distance(vUv, vec2(0.5));
           col *= 1.0 - uVignette * smoothstep(0.42, 0.86, d);
           gl_FragColor = vec4(col, tex.a);
@@ -1883,17 +2090,17 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     // câmera
     const portrait = window.innerHeight > window.innerWidth;
     const cam = {
-      az: 0.55, pol: 0.94, dist: portrait ? 37 : 31,
+      az: 0.3, pol: 1.3, dist: 60, ox: 0, oy: 0, cine: cinematicRef.current ? 1 : 0,
       tx: 0, tz: 0,
-      dAz: 0.55, dPol: 0.94, dDist: portrait ? 37 : 31, dTx: 0, dTz: 0,
+      dAz: 0.55, dPol: 0.93, dDist: portrait ? 62 : 46, dTx: 0, dTz: 0,
       interacted: false,
     };
     controlsRef.current = {
       rotate: (d) => { cam.dAz += d; cam.interacted = true; },
-      zoom: (f) => { cam.dDist = clamp(cam.dDist * f, 13, 58); cam.interacted = true; },
+      zoom: (f) => { cam.dDist = clamp(cam.dDist * f, 18, 84); cam.interacted = true; },
       reset: () => {
-        cam.dAz = 0.55; cam.dPol = 0.94; cam.dTx = 0; cam.dTz = 0;
-        cam.dDist = window.innerHeight > window.innerWidth ? 37 : 31;
+        cam.dAz = 0.55; cam.dPol = 0.93; cam.dTx = 0; cam.dTz = 0;
+        cam.dDist = window.innerHeight > window.innerWidth ? 62 : 46;
         cam.interacted = true;
       },
       focusPlot: (plot) => {
@@ -1901,12 +2108,12 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         const p = plotPosition(plot);
         cam.dTx = p.x * 0.55;
         cam.dTz = p.z * 0.55;
-        cam.dDist = Math.min(cam.dDist, 30);
+        cam.dDist = Math.min(cam.dDist, 42);
       },
       focusPoint: (x, z) => {
         cam.dTx = x * 0.72;
         cam.dTz = z * 0.72;
-        cam.dDist = Math.min(cam.dDist, 21);
+        cam.dDist = Math.min(cam.dDist, 29);
         cam.interacted = true;
       },
     };
@@ -1934,6 +2141,16 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       debrisMesh.visible = level === 0;
       motes.visible = level === 0;
       for (const m of env.mist) m.visible = level < 2;
+      // no econômico: menos capim, céu sem nuvens, sombra simples e sem luz rebatida
+      env.tufts.count = Math.round(env.tuftCount * (level === 0 ? 1 : level === 1 ? 0.55 : 0.25));
+      skyUniforms.uClouds.value = level < 2 ? 1 : 0;
+      const bounce = level < 2 ? bounceTex : null;
+      const shadowType = level < 2 ? THREE.PCFSoftShadowMap : THREE.BasicShadowMap;
+      if (scene.environment !== bounce || renderer.shadowMap.type !== shadowType) {
+        scene.environment = bounce;
+        renderer.shadowMap.type = shadowType;
+        scene.traverse((o) => { if (o instanceof THREE.Mesh) (o.material as THREE.Material).needsUpdate = true; });
+      }
       const shadowSize = level === 0 ? 2048 : 1024;
       if (sun.shadow.mapSize.x !== shadowSize) {
         sun.shadow.mapSize.set(shadowSize, shadowSize);
@@ -1985,7 +2202,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       } else if (pointers.size === 2) {
         const pts = [...pointers.values()];
         const d = Math.hypot((pts[0]?.x ?? 0) - (pts[1]?.x ?? 0), (pts[0]?.y ?? 0) - (pts[1]?.y ?? 0));
-        if (pinchDist > 0 && d > 0) cam.dDist = clamp(cam.dDist * (pinchDist / d), 13, 58);
+        if (pinchDist > 0 && d > 0) cam.dDist = clamp(cam.dDist * (pinchDist / d), 18, 84);
         pinchDist = d;
       }
     };
@@ -2051,7 +2268,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      cam.dDist = clamp(cam.dDist * (e.deltaY > 0 ? 1.09 : 0.92), 13, 58);
+      cam.dDist = clamp(cam.dDist * (e.deltaY > 0 ? 1.09 : 0.92), 18, 84);
       cam.interacted = true;
     };
     const onContextLost = (e: Event) => {
@@ -2071,7 +2288,8 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     let fireTimer = 0;
     let shootSoundTimer = 0;
     let smokeTimer = 0;
-    let wallR = 15.6;
+    // já abre no tamanho certo: numa cidade grande, ninguém fica fora da muralha
+    let wallR = stateRef.current ? wallRadiusFor(cityTier(stateRef.current).plots) : 15.6;
     let time = 0;
     let last = performance.now();
     let raf = 0;
@@ -2083,12 +2301,13 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     let caravanT = 1; // 0 na estrada -> 1 estacionada dentro da cidade
     // ondas de ruído saindo dos prédios barulhentos
     const noiseRings: { mesh: THREE.Mesh; life: number }[] = [];
-    const noiseRingGeo = new THREE.TorusGeometry(1, 0.045, 8, 40);
+    const noiseRingGeo = new THREE.TorusGeometry(1, 0.018, 6, 64);
     let noiseTimer = 0;
     let noiseValue = 0;
     let wetness = 0;
     let frameNight = 0;
 
+    let opening = true; // ao abrir o jogo, todo mundo já está no seu canto
     const syncFigures = (s: GameState) => {
       const seen = new Set<number>();
       for (const sv of s.survivors) {
@@ -2097,14 +2316,24 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         if (!a) {
           const fig = buildFigure(sv);
           scene.add(fig.group);
+          let x = Math.cos(GATE_ANGLE) * (wallR - 2), z = Math.sin(GATE_ANGLE) * (wallR - 2); // quem chega entra pelo portão
+          if (opening) {
+            const home = sv.buildingId ? s.buildings.find((b) => b.id === sv.buildingId) : undefined;
+            const p = home ? plotPosition(home.plot) : { x: 0, z: 0 };
+            const ang = home ? Math.atan2(-p.z, -p.x) + (Math.random() - 0.5) * 1.2 : Math.random() * Math.PI * 2;
+            const r = 2.8 + Math.random();
+            x = p.x + Math.cos(ang) * r;
+            z = p.z + Math.sin(ang) * r;
+          }
           a = {
-            x: Math.cos(GATE_ANGLE) * (wallR - 2), z: Math.sin(GATE_ANGLE) * (wallR - 2),
-            tx: 0, tz: 0, heading: Math.PI, phase: Math.random() * 9, wait: 0,
+            x, z,
+            tx: x, tz: z, heading: Math.PI, phase: Math.random() * 9, wait: 0,
             speed: 1.7 + seeded(sv.id) * 0.7, moving: false, fig,
           };
           agents.set(sv.id, a);
         }
       }
+      opening = false;
       for (const [id, a] of [...agents]) {
         if (!seen.has(id)) {
           scene.remove(a.fig.group);
@@ -2115,6 +2344,8 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     };
 
     const updateAgents = (s: GameState, dt: number, night: boolean) => {
+      const obstacles: Obstacle[] = s.buildings.map((b) => ({ ...plotPosition(b.plot), r: 2.5 }));
+      obstacles.push({ x: 0, z: 0, r: 1.65 }); // poço
       for (const sv of s.survivors) {
         const a = agents.get(sv.id);
         if (!a) continue;
@@ -2139,20 +2370,25 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         a.fig.group.visible = true;
         const dx = a.tx - a.x, dz = a.tz - a.z;
         const dist = Math.hypot(dx, dz);
-        if (dist > 0.25) {
+        // parado, só volta a andar se o destino estiver longe (não fica marchando no lugar)
+        if (dist > (a.moving ? 0.25 : 0.9)) {
+          if (!a.moving) a.wait = 0;
           a.moving = true;
+          const { vx, vz } = steerAround(a.x, a.z, a.tx, a.tz, obstacles);
           const step = Math.min(dist, a.speed * dt);
-          a.x += (dx / dist) * step;
-          a.z += (dz / dist) * step;
-          a.heading = Math.atan2(dx, dz);
+          a.x += vx * step;
+          a.z += vz * step;
+          const turn = Math.atan2(vx, vz) - a.heading;
+          a.heading += Math.atan2(Math.sin(turn), Math.cos(turn)) * Math.min(1, dt * 9);
           a.phase += dt * 9.5;
-          a.wait = 0;
+          a.wait -= dt;
+          if (a.wait < -20) { a.tx = a.x; a.tz = a.z; } // caminho sem saída: desiste e escolhe outro
         } else {
+          if (a.moving) a.wait = 2.5 + Math.random() * 5; // chegou: fica um pouco antes de sair de novo
           a.moving = false;
           a.phase += dt * 2;
           a.wait -= dt;
           if (a.wait <= 0) {
-            a.wait = 2.5 + Math.random() * 5;
             const home = sv.buildingId ? s.buildings.find((b) => b.id === sv.buildingId) : undefined;
             const roll = Math.random();
             if (night && sv.role === "guarda") {
@@ -2169,8 +2405,10 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
               const market = s.buildings.find((b) => b.type === "mercado");
               if (market && roll < 0.86 && !night) {
                 const p = plotPosition(market.plot);
-                a.tx = p.x + (Math.random() - 0.5) * 4.6;
-                a.tz = p.z + (Math.random() - 0.5) * 4.6;
+                const ang = Math.atan2(-p.z, -p.x) + (Math.random() - 0.5) * 1.8; // na frente das bancas
+                const r = 2.7 + Math.random() * 0.9;
+                a.tx = p.x + Math.cos(ang) * r;
+                a.tz = p.z + Math.sin(ang) * r;
               } else {
                 const ang = Math.random() * Math.PI * 2;
                 const r = 1.8 + Math.random() * 2.8;
@@ -2178,6 +2416,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
                 a.tz = Math.sin(ang) * r;
               }
             }
+            const spot = freeSpot(a.tx, a.tz, obstacles);
+            a.tx = spot.x;
+            a.tz = spot.z;
           }
         }
         a.fig.group.position.x = a.x;
@@ -2258,16 +2499,15 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       const segW = (Math.PI * 2 * R) / segs + 0.18;
       for (let i = 0; i < segs; i++) {
         const a = (i / segs) * Math.PI * 2;
-        const gateDist = Math.abs(((a - GATE_ANGLE + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-        if (gateDist > Math.PI - 0.125) continue; // vão do portão
+        if (gateGap(a) < 0.125) continue; // vão do portão
         const m = new THREE.Mesh(new THREE.BoxGeometry(segW, 3.2, 0.8));
         m.position.set(Math.cos(a) * R, 1.6, Math.sin(a) * R);
         m.rotation.y = -a + Math.PI / 2;
         meshes.push(m);
       }
       for (const sx of [-1, 1]) { // pilares do portão
-        const m = new THREE.Mesh(new THREE.BoxGeometry(0.9, 4.4, 1.1));
-        m.position.set(sx * 1.95, 2.2, R);
+        const m = new THREE.Mesh(new THREE.BoxGeometry(2.5, 4.4, 1.1));
+        m.position.set(sx * 2.75, 2.2, R);
         meshes.push(m);
       }
       for (const b of s.buildings) {
@@ -2309,7 +2549,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         crowd = null; // segue no modo leve
       }
     };
-    void initNav()
+    void initNavOnce()
       .then(() => {
         navReady = true;
         if (lastState && !disposed) rebuildNavMesh(lastState);
@@ -2550,6 +2790,8 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         }
         buildingFx = { spinners: [], flags: [], glows: [], cones: [] };
         for (const b of s.buildings) buildingsGroup.add(buildBuilding(b, mats, buildingFx));
+        mergeAcross(buildingsGroup, new Set<THREE.Object3D>([...buildingFx.spinners, ...buildingFx.flags, ...buildingFx.cones]));
+        withSnow(buildingsGroup);
       }
       // terrenos
       const occupied = new Set(s.buildings.map((b) => b.plot));
@@ -2569,29 +2811,39 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           const isOcc = occupied.has(plot);
           const occBuilding = s.buildings.find((b) => b.plot === plot);
           const districtMat = occBuilding
-            ? new THREE.MeshStandardMaterial({
+            ? mats.own(`chao:${DISTRICT_OF[occBuilding.type]}`, () => new THREE.MeshStandardMaterial({
                 map: tiled(tex.stone, 1.6),
                 ...pbrMaps(tex, "stone", 1.6),
                 color: new THREE.Color(DISTRICT_COLOR[DISTRICT_OF[occBuilding.type]]).lerp(new THREE.Color("#8a7f6d"), 0.62),
                 roughness: 1,
-              })
+              }))
             : null;
-          box(pad, isOcc ? mats.stone : mats.dirt, 0, 0.06, 0, 4.75, 0.12, 4.75, { cast: false });
-          box(pad, districtMat ?? mats.woodDark, 0, 0.13, 0, 4.4, 0.05, 4.4, { cast: false });
+          if (districtMat) {
+            box(pad, mats.stone, 0, 0.06, 0, 4.75, 0.12, 4.75, { cast: false });
+            box(pad, districtMat, 0, 0.13, 0, 4.4, 0.05, 4.4, { cast: false });
+          } else {
+            box(pad, mats.dirt, 0, 0.03, 0, 4.3, 0.06, 4.3, { cast: false });
+          }
           if (!isOcc) {
             for (const [cx, cz] of [[-2.18, -2.18], [2.18, -2.18], [-2.18, 2.18], [2.18, 2.18]] as const) {
-              box(pad, mats.woodDark, cx, 0.34, cz, 0.17, 0.68, 0.17);
+              box(pad, mats.wood, cx, 0.32, cz, 0.12, 0.64, 0.12);
             }
+            for (const e of [-2.18, 2.18]) { // barbante de obra
+              box(pad, mats.white, 0, 0.5, e, 4.36, 0.03, 0.03, { cast: false });
+              box(pad, mats.white, e, 0.5, 0, 0.03, 0.03, 4.36, { cast: false });
+            }
+            cyl(pad, mats.metal, 0, 0.6, 0, 0.045, 0.045, 1.2, {}, 8);
             const marker = new THREE.Group();
-            box(marker, mats.amber, 0, 0, 0, 0.9, 0.26, 0.26, { cast: false });
-            box(marker, mats.amber, 0, 0, 0, 0.26, 0.9, 0.26, { cast: false });
-            marker.position.y = 1.45;
+            box(marker, mats.buildSign, 0, 0, 0, 0.78, 0.78, 0.05, { rz: Math.PI / 4 });
+            marker.position.y = 1.55;
             pad.add(marker);
             markers.push({ group: marker, plot });
           }
           mergeStaticChildren(pad);
           plotsGroup.add(pad);
         }
+        mergeAcross(plotsGroup);
+        withSnow(plotsGroup, 0.6);
         // árvores internas nos cantos livres
         const tSig = `${tier.plots}:${pSig}`;
         if (tSig !== innerTreesSig) {
@@ -2611,12 +2863,13 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
             const tree = new THREE.Group();
             tree.position.set(x, 0, z);
             cyl(tree, mats.trunk, 0, 1.05, 0, 0.15, 0.24, 2.1, {}, 9);
-            const c1 = put(tree, new THREE.Mesh(new THREE.IcosahedronGeometry(1.28, 1), mats.leaf2), 0, 2.95, 0);
-            c1.scale.y = 0.92;
-            put(tree, new THREE.Mesh(new THREE.IcosahedronGeometry(0.88, 1), mats.leaf), 0.72, 2.4, 0.38);
             mergeStaticChildren(tree);
+            const crown = new THREE.Mesh(canopyGeometry([[0, 2.9, 0, 1.15], [0.75, 2.4, 0.4, 0.8], [-0.7, 2.5, -0.35, 0.85]], 2), innerLeaf);
+            put(tree, crown, 0, 0, 0, { ry: i * 1.9 });
             innerTrees.add(tree);
           }
+          mergeAcross(innerTrees);
+          withSnow(innerTrees);
         }
       }
       // muralha
@@ -2638,6 +2891,8 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         });
         const wallH = (2.45 + Math.min(1.8, muralhaLevels * 0.23)) * (0.45 + 0.55 * wallPct);
         wallGroup = buildWall(mats, wallH, wallPct, wallGlows, wallCones);
+        mergeAcross(wallGroup);
+        withSnow(wallGroup);
         scene.add(wallGroup);
       }
       caravan.visible = !!s.caravan;
@@ -2657,7 +2912,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         lastState = s;
         // qualidade adaptativa no modo automático
         frameEma = frameEma * 0.94 + Math.min(rawDt * 1000, 80) * 0.06;
-        if (++framesSinceQualityCheck > 150) {
+        if (++framesSinceQualityCheck > 90) {
           framesSinceQualityCheck = 0;
           if (qualityRef.current === "auto" && frameEma > 27 && qualityLevel < 2) qualityLevel++;
         }
@@ -2671,13 +2926,28 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         cam.dist = lerp(cam.dist, cam.dDist, k);
         cam.tx = lerp(cam.tx, cam.dTx, k);
         cam.tz = lerp(cam.tz, cam.dTz, k);
-        const eye = new THREE.Vector3(
-          cam.tx + cam.dist * Math.sin(cam.az) * Math.sin(cam.pol),
-          1.4 + cam.dist * Math.cos(cam.pol),
-          cam.tz + cam.dist * Math.cos(cam.az) * Math.sin(cam.pol),
+        cam.cine = lerp(cam.cine, cinematicRef.current ? 1 : 0, reducedMotion ? 1 : Math.min(1, dt * 1.7));
+        if (cam.cine < 0.002) cam.cine = 0;
+        const tall = lastH > lastW;
+        const c = cam.cine;
+        const vAz = lerp(cam.az, 0.42 + (reducedMotion ? 0 : Math.sin(time * 0.07) * 0.1), c);
+        const vPol = lerp(cam.pol, 1.36, c);
+        const vDist = lerp(cam.dist, (tall ? 56 : 44) + (wallR - 15.6) * 2.2, c);
+        const vY = lerp(1.4, 5.2, c);
+        camera.position.set(
+          cam.tx + vDist * Math.sin(vAz) * Math.sin(vPol),
+          vY + vDist * Math.cos(vPol),
+          cam.tz + vDist * Math.cos(vAz) * Math.sin(vPol),
         );
-        camera.position.copy(eye);
-        camera.lookAt(cam.tx, 1.4, cam.tz);
+        camera.lookAt(cam.tx, vY, cam.tz);
+        // recorte deslocado: a cidade fica no meio do espaço livre da tela
+        const ins = insetRef.current;
+        const wantX = ((ins?.right ?? 0) - (ins?.left ?? 0)) / 2;
+        const wantY = (ins?.bottom ?? 0) / 2;
+        cam.ox = lerp(cam.ox, wantX, k);
+        cam.oy = lerp(cam.oy, wantY, k);
+        if (lastW && lastH) camera.setViewOffset(lastW, lastH, cam.ox, cam.oy, lastW, lastH);
+        gate.sign.update(s.survivors.length, s.era);
 
         const tier = cityTier(s);
         wallR = lerp(wallR, wallRadiusFor(tier.plots), Math.min(1, dt * 0.7));
@@ -2689,7 +2959,11 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         }
         gate.group.position.set(Math.cos(GATE_ANGLE) * wallR, 0, Math.sin(GATE_ANGLE) * wallR);
         gate.group.rotation.y = Math.atan2(Math.cos(GATE_ANGLE), Math.sin(GATE_ANGLE));
-        gateLight.position.set(0, 4.6, wallR + 1.2);
+        const hordeAt = hordeApproachAngle(s.day);
+        hordeSign.position.set(Math.cos(hordeAt) * (wallR + 4), 0, Math.sin(hordeAt) * (wallR + 4));
+        hordeSign.rotation.y = vAz; // sempre legível, de qualquer ângulo da câmera
+        hordeSign.visible = c < 0.5;
+        gateLight.position.set(0, 3.9, wallR + 2.6);
         // caravana chegando pela estrada e entrando pelo portão
         if (s.caravan) {
           const key = `${s.caravan.merchant}:${s.day}`;
@@ -2721,11 +2995,17 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           night = t < 0.1 ? 0.78 + (t / 0.1) * 0.22 : t > 0.9 ? 1 - ((t - 0.9) / 0.1) * 0.4 : 1;
           sunT = 1;
         }
-        const dusk = s.phase === "dia"
+        let dusk = s.phase === "dia"
           ? clamp(1 - Math.abs(sunT - 0.96) / 0.15, 0, 1) + clamp(1 - Math.abs(sunT - 0.03) / 0.1, 0, 1) * 0.7
           : 0;
+        if (c > 0) { // a tela inicial é sempre no último sol do dia
+          night = lerp(night, 0.34, c);
+          sunT = lerp(sunT, 0.95, c);
+          dusk = lerp(dusk, 1, c);
+        }
         const weather = weatherOfDay(s.day);
-        const overcast = weather === "chuva" ? 0.72 : weather === "neblina" ? 0.55 : weather === "poeira" ? 0.35 : 0;
+        const overcast = (weather === "chuva" ? 0.72 : weather === "neblina" ? 0.55 : weather === "poeira" ? 0.35 : 0) * (1 - c * 0.7);
+        const bloodMoon = seasonOf(s.day).id === "lua-sangue";
         const sunAngle = Math.PI * (0.1 + 0.8 * sunT);
         const sunDir = new THREE.Vector3(Math.cos(sunAngle), Math.sin(sunAngle) * 0.92 + 0.16, 0.42).normalize();
         const moonDir = new THREE.Vector3(-0.45, 0.78, -0.35).normalize();
@@ -2733,20 +3013,26 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         sun.position.copy(lightDir).multiplyScalar(85);
         sun.color.copy(new THREE.Color("#fff1d6"))
           .lerp(new THREE.Color("#ff9a4d"), clamp(dusk, 0, 1))
-          .lerp(new THREE.Color("#8fb2e8"), night);
-        sun.intensity = lerp(3.0, 0.85, night) * (1 - overcast * 0.55);
-        hemi.color.copy(new THREE.Color("#bcd8ea")).lerp(new THREE.Color("#33456b"), night);
-        hemi.groundColor.copy(new THREE.Color("#6d5f43")).lerp(new THREE.Color("#1d2638"), night);
-        hemi.intensity = lerp(0.9, 0.5, night) * (1 - overcast * 0.25);
-        renderer.toneMappingExposure = lerp(1.12, 0.92, night) * (1 - overcast * 0.12);
+          .lerp(new THREE.Color("#8fb2e8"), night)
+          .lerp(new THREE.Color("#ff5a45"), bloodMoon ? night * 0.6 : 0);
+        sun.intensity = lerp(3.1, 1.15, night) * (1 - overcast * 0.55);
+        hemi.color.copy(new THREE.Color("#bcd8ea")).lerp(new THREE.Color(bloodMoon ? "#7a4658" : "#4a608f"), night);
+        hemi.groundColor.copy(new THREE.Color("#6d5f43")).lerp(new THREE.Color("#28324a"), night);
+        hemi.intensity = lerp(1.05, 0.75, night) * (effLevel < 2 ? 1 : lerp(1.5, 3.4, night)) * (1 - overcast * 0.2);
+        scene.environmentIntensity = lerp(0.42, 0.16, night);
+        for (const m of env.ruinMats) m.emissiveIntensity = night * 1.1;
+        gate.signMat.emissiveIntensity = 0.08 + night * 0.3;
+        gate.signMat.color.setScalar(lerp(1, 0.4, night)); // o lampião não pode apagar as letras
+        renderer.toneMappingExposure = lerp(1.12, 0.92, night) * (1 - overcast * 0.12) * (1 - snowAmount.value * (1 - night) * 0.2) // neve reflete demais
+          * (effLevel < 2 ? 1 : lerp(1, 1.75, night)); // no econômico não há luz rebatida: compensa na exposição
 
         const skyTop = new THREE.Color("#4f93cc")
           .lerp(new THREE.Color("#7a6a9e"), clamp(dusk, 0, 1) * 0.7)
-          .lerp(new THREE.Color("#0a1428"), night)
+          .lerp(new THREE.Color(bloodMoon ? "#2a0d18" : "#0a1428"), night)
           .lerp(new THREE.Color("#6d7d8c"), overcast * (1 - night) * 0.75);
         const skyHorizon = new THREE.Color("#d9e4da")
           .lerp(new THREE.Color("#f0a35e"), clamp(dusk, 0, 1) * 0.85)
-          .lerp(new THREE.Color("#16233c"), night)
+          .lerp(new THREE.Color(bloodMoon ? "#4a1c26" : "#16233c"), night)
           .lerp(new THREE.Color("#9aa5a8"), overcast * (1 - night) * 0.7)
           .lerp(new THREE.Color("#c9a878"), weather === "poeira" ? 0.45 * (1 - night) : 0);
         skyUniforms.uTop.value.copy(skyTop);
@@ -2754,17 +3040,19 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         skyUniforms.uSunDir.value.copy(sunDir);
         skyUniforms.uSunColor.value.copy(new THREE.Color("#ffd9a0").lerp(new THREE.Color("#ff8a3c"), clamp(dusk, 0, 1)));
         skyUniforms.uNight.value = night;
+        skyUniforms.uTime.value = time;
+        skyUniforms.uCover.value = overcast;
+        windTime.value = reducedMotion ? 0 : time * (weather === "poeira" ? 2.2 : weather === "chuva" ? 1.5 : 1);
         const fog = scene.fog as THREE.Fog;
         fog.color.copy(skyHorizon);
-        const fogNearBase = weather === "neblina" ? 36 : weather === "chuva" ? 46 : 58;
-        const fogFarBase = weather === "neblina" ? 118 : weather === "chuva" ? 138 : 178;
+        const fogNearBase = weather === "neblina" ? 50 : weather === "chuva" ? 58 : 70;
+        const fogFarBase = weather === "neblina" ? 136 : weather === "chuva" ? 165 : 215;
         fog.near = fogNearBase - night * 16;
         fog.far = fogFarBase - night * 42;
 
         sunSprite.position.copy(sunDir).multiplyScalar(196);
         (sunSprite.material as THREE.SpriteMaterial).opacity = clamp(1 - night * 1.4, 0, 1) * (1 - overcast * 0.8);
         moon.position.copy(moonDir).multiplyScalar(196);
-        const bloodMoon = seasonOf(s.day).id === "lua-sangue";
         (moon.material as THREE.MeshBasicMaterial).opacity = clamp(night * 1.3 - 0.15, 0, 1);
         (moon.material as THREE.MeshBasicMaterial).color.copy(
           new THREE.Color("#e8eef7").lerp(new THREE.Color("#ff4a3c"), bloodMoon ? 0.85 : 0),
@@ -2785,7 +3073,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           cm.color.copy(new THREE.Color("#f4f7f9")
             .lerp(new THREE.Color("#5d6672"), overcast * 0.85)
             .lerp(new THREE.Color("#1a2438"), night));
-          cm.opacity = (0.5 + overcast * 0.32) * (1 - night * 0.45);
+          cm.opacity = overcast * 0.5 * (1 - night * 0.45); // o céu já tem nuvens; estas só pesam no tempo fechado
         }
 
         // luzes acesas à noite: janelas quentes/frias, placas, holofotes
@@ -2831,7 +3119,8 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         env.pathMat.roughness = lerp(1, 0.55, wetness);
         env.innerMat.color.setScalar(lerp(1, 0.72, wetness));
         env.groundMat.color.setScalar(lerp(1, 0.8, wetness));
-        env.puddleMat.opacity = 0.08 + wetness * 0.62;
+        env.puddles.visible = effLevel < 2 && wetness > 0.04; // seco não tem poça
+        env.puddleMat.opacity = wetness * 0.7;
         env.puddleMat.emissiveIntensity = 0.25 + night * 0.55 + wetness * 0.3;
         env.streakMat.opacity = night * (0.1 + wetness * 0.5);
         // névoa baixa derivando
@@ -2845,14 +3134,17 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           );
         }
         // bloom contido de dia, presente à noite
-        bloom.strength = lerp(0.16, 0.55, night) + clamp(dusk, 0, 1) * 0.1;
+        bloom.strength = (lerp(0.16, 0.55, night) + clamp(dusk, 0, 1) * 0.1) * (1 - snowAmount.value * (1 - night) * 0.9);
         bloom.threshold = lerp(0.92, 0.7, night);
         // correção de cor por fase/clima/estação (suave, sem estourar a UI)
         const seasonId = seasonOf(s.day).id;
+        const snowTarget = seasonId === "inverno" ? 1 : 0;
+        snowAmount.value = time < 0.5 ? snowTarget : lerp(snowAmount.value, snowTarget, Math.min(1, dt * 0.25));
+        env.flowers.visible = snowAmount.value < 0.5;
         let sat = lerp(1.07, 0.94, night) + clamp(dusk, 0, 1) * 0.06;
         let con = lerp(1.03, 1.08, night);
         const tint = new THREE.Vector3(
-          lerp(1.03, 0.92, night) + clamp(dusk, 0, 1) * 0.05,
+          lerp(1.03, 0.94, night) + clamp(dusk, 0, 1) * 0.05,
           lerp(1.0, 0.98, night),
           lerp(0.95, 1.12, night) - clamp(dusk, 0, 1) * 0.05,
         );
@@ -2866,14 +3158,13 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         const gk = Math.min(1, dt * 1.6);
         gu.uSaturation!.value = lerp(gu.uSaturation!.value as number, sat, gk);
         gu.uContrast!.value = lerp(gu.uContrast!.value as number, con, gk);
-        gu.uVignette!.value = lerp(gu.uVignette!.value as number, lerp(0.16, 0.3, night), gk);
+        gu.uVignette!.value = lerp(gu.uVignette!.value as number, lerp(0.1, 0.24, night), gk);
         (gu.uTint!.value as THREE.Vector3).lerp(tint, gk);
         frameNight = night;
         for (const spinner of buildingFx.spinners) spinner.rotation.z += dt * 4.2;
         for (const flag of buildingFx.flags) flag.rotation.y = Math.sin(time * 2.4 + flag.position.x) * 0.3;
         for (const marker of markers) {
-          marker.group.position.y = 1.45 + Math.sin(time * 2.4 + marker.plot) * 0.15;
-          marker.group.rotation.y = time * 0.9 + marker.plot;
+          marker.group.rotation.y = vAz - (marker.group.parent?.rotation.y ?? 0); // sempre de frente
           const sel = selectedRef.current === marker.plot;
           marker.group.scale.setScalar(sel ? 1.3 : 1);
         }

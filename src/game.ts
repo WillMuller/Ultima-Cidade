@@ -156,22 +156,22 @@ export interface Building {
 
 export type Trait = "trabalhador" | "forte" | "sortudo" | "carismatico" | "resistente" | "genio";
 export const TRAIT_LABEL: Record<Trait, string> = {
-  trabalhador: "Trabalhador · +25% produção",
-  forte: "Forte · +defesa e produção",
-  sortudo: "Sortudo · expedições rendem mais",
-  carismatico: "Carismático · comércio rende mais",
-  resistente: "Resistente · se machuca menos",
-  genio: "Gênio · ganha XP 2× mais rápido",
+  trabalhador: "Trabalhador: +25% produção",
+  forte: "Forte: +defesa e produção",
+  sortudo: "Sortudo: expedições rendem mais",
+  carismatico: "Carismático: comércio rende mais",
+  resistente: "Resistente: se machuca menos",
+  genio: "Gênio: ganha XP 2× mais rápido",
 };
 
 export type Flaw = "medroso" | "preguicoso" | "comilao" | "teimoso" | "desastrado" | "insone";
 export const FLAW_LABEL: Record<Flaw, string> = {
-  medroso: "Medroso · moral cai à noite",
-  preguicoso: "Preguiçoso · produz menos",
-  comilao: "Comilão · sente fome mais rápido",
-  teimoso: "Teimoso · aprende mais devagar",
-  desastrado: "Desastrado · se machuca mais",
-  insone: "Insone · descansa mal",
+  medroso: "Medroso: moral cai à noite",
+  preguicoso: "Preguiçoso: produz menos",
+  comilao: "Comilão: sente fome mais rápido",
+  teimoso: "Teimoso: aprende mais devagar",
+  desastrado: "Desastrado: se machuca mais",
+  insone: "Insone: descansa mal",
 };
 const FLAWS: Flaw[] = ["medroso", "preguicoso", "comilao", "teimoso", "desastrado", "insone"];
 export function flawFor(sv: Pick<Survivor, "id" | "name">): Flaw {
@@ -286,8 +286,9 @@ export const clamp = (v: number, min: number, max: number) => Math.max(min, Math
 
 export function fmt(n: number): string {
   if (n < 1000) return String(Math.floor(n));
-  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0).replace(".", ",")} mil`;
-  if (n < 1_000_000_000) return `${(n / 1_000_000).toFixed(1).replace(".", ",")} mi`;
+  // os limites já contam o arredondamento: 999.900 vira "1,0 mi", não "1000 mil"
+  if (n < 999_500) return `${(n / 1000).toFixed(n < 9_950 ? 1 : 0).replace(".", ",")} mil`;
+  if (n < 999_950_000) return `${(n / 1_000_000).toFixed(1).replace(".", ",")} mi`;
   return `${(n / 1_000_000_000).toFixed(1).replace(".", ",")} bi`;
 }
 
@@ -366,7 +367,8 @@ export function newGame(): GameState {
   s.wallHp = wallMax(s);
   generateMissions(s);
   addLog(s, "Vocês levantaram as primeiras paredes. A noite vem aí — reforcem a defesa.", "info");
-  addLog(s, "Marina já está vendendo o excedente no mercado para viajantes.", "trade");
+  const seller = s.survivors.find((x) => x.role === "comerciante");
+  if (seller) addLog(s, `${seller.name} já está vendendo o excedente no mercado para viajantes.`, "trade");
   return s;
 }
 
@@ -454,6 +456,16 @@ export function productionPerDay(s: GameState): Record<ResKey, number> {
     }
   }
   return out;
+}
+
+/** O que a cidade gasta por dia: comida por morador, energia por torre, hospital e laboratório. */
+export function consumptionPerDay(s: GameState): { comida: number; energia: number } {
+  const decree = decreeActive(s, "racionamento") ? 0.65 : decreeActive(s, "festival") ? 1.5 : 1;
+  const winter = seasonOf(s.day).id === "inverno" ? 1.3 : 1;
+  return {
+    comida: s.survivors.length * 2.2 * decree * winter,
+    energia: s.buildings.filter((b) => ["laboratorio", "hospital", "torre"].includes(b.type)).length * 9,
+  };
 }
 
 export function popCap(s: GameState): number {
@@ -679,7 +691,8 @@ export function hordeApproachAngle(day: number): number {
   return (x - Math.floor(x)) * Math.PI * 2;
 }
 export function approachLabel(angle: number): string {
-  const names = ["do leste", "do nordeste", "do norte", "do noroeste", "do oeste", "do sudoeste", "do sul (estrada)", "do sudeste"];
+  // na cena, +x é leste e +z é sul: a estrada e o portão ficam no sul (π/2)
+  const names = ["do leste", "do sudeste", "do sul (estrada)", "do sudoeste", "do oeste", "do noroeste", "do norte", "do nordeste"];
   const idx = Math.round((((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
   return names[idx] ?? "do sul (estrada)";
 }
@@ -706,8 +719,8 @@ export function plotPosition(plot: number): { x: number; z: number; angle: numbe
 // ---------- clima do dia (determinístico pelo dia; muda a cena e rende bônus) ----------
 export type Weather = "limpo" | "chuva" | "neblina" | "poeira";
 export const WEATHER_LABEL: Record<Weather, string> = {
-  limpo: "Céu limpo · geradores +10%",
-  chuva: "Chuva · fazendas +15%",
+  limpo: "Céu limpo, geradores +10%",
+  chuva: "Chuva, fazendas +15%",
   neblina: "Neblina sobre as ruínas",
   poeira: "Vento de poeira",
 };
@@ -867,22 +880,22 @@ export function labLevel(s: GameState): number {
 export interface DestDef {
   id: string; name: string; desc: string; secs: number; risk: number; lootMult: number;
   focus: ResKey; // recurso que mais rende lá
-  mapX: number; mapY: number; // posição no mapa (0..100)
+  mapX: number; mapY: number; // posição no mapa (0..100), no mesmo rumo de `angle` e mais longe quanto maior a viagem
   angle: number; // direção de saída da cidade (rad)
   project?: string; // projeto raro que pode ser achado
 }
 export const PROJECT_LABEL: Record<string, string> = {
-  "estufa": "Estufa de vidro · fazendas +18% de comida para sempre",
-  "torre-besta": "Torre de besta · defesas +14% de dano para sempre",
-  "radio": "Rádio da estrada · caravanas vêm mais seguido e mais baratas",
+  "estufa": "Estufa de vidro: fazendas +18% de comida para sempre",
+  "torre-besta": "Torre de besta: defesas +14% de dano para sempre",
+  "radio": "Rádio da estrada: caravanas vêm mais seguido e mais baratas",
 };
 export const DESTINATIONS: DestDef[] = [
-  { id: "bairro", name: "Bairro Próximo", desc: "Casas vazias aqui do lado. Pouco risco, pouco loot.", secs: 35, risk: 0.08, lootMult: 1, focus: "madeira", mapX: 62, mapY: 66, angle: 0.9 },
-  { id: "mercado-velho", name: "Supermercado Abandonado", desc: "O depósito ainda guarda comida. Saqueadores rondam.", secs: 65, risk: 0.22, lootMult: 2.4, focus: "comida", mapX: 78, mapY: 38, angle: 0.1 },
-  { id: "hospital-ruinas", name: "Hospital em Ruínas", desc: "Remédios e curativos. Quem voltar, volta tratado — e pode achar a estufa.", secs: 85, risk: 0.3, lootMult: 3.2, focus: "comida", mapX: 24, mapY: 30, angle: 2.6, project: "estufa" },
-  { id: "delegacia", name: "Delegacia Tomada", desc: "Armas e metal no cofre. Pode render o projeto da torre de besta.", secs: 95, risk: 0.38, lootMult: 4, focus: "metal", mapX: 18, mapY: 72, angle: 3.6, project: "torre-besta" },
+  { id: "bairro", name: "Bairro Próximo", desc: "Casas vazias aqui do lado. Pouco risco, pouco loot.", secs: 35, risk: 0.08, lootMult: 1, focus: "madeira", mapX: 63, mapY: 77, angle: 0.9 },
+  { id: "mercado-velho", name: "Supermercado Abandonado", desc: "O depósito ainda guarda comida. Saqueadores rondam.", secs: 65, risk: 0.22, lootMult: 2.4, focus: "comida", mapX: 82, mapY: 59, angle: 0.1 },
+  { id: "hospital-ruinas", name: "Hospital em Ruínas", desc: "Remédios e curativos. Quem voltar, volta tratado — e pode achar a estufa.", secs: 85, risk: 0.3, lootMult: 3.2, focus: "comida", mapX: 21, mapY: 78, angle: 2.6, project: "estufa" },
+  { id: "delegacia", name: "Delegacia Tomada", desc: "Armas e metal no cofre. Pode render o projeto da torre de besta.", secs: 95, risk: 0.38, lootMult: 4, focus: "metal", mapX: 18, mapY: 34, angle: 3.6, project: "torre-besta" },
   { id: "ruinas", name: "Ruínas da Cidade Velha", desc: "Onde tudo começou. Tesouros, mortos e talvez gente viva.", secs: 110, risk: 0.42, lootMult: 5, focus: "sucata", mapX: 50, mapY: 12, angle: 4.7 },
-  { id: "bunker", name: "Bunker Selado", desc: "Longe e perigoso. Lá dentro pode estar o rádio da estrada.", secs: 150, risk: 0.55, lootMult: 7, focus: "energia", mapX: 86, mapY: 84, angle: 5.6, project: "radio" },
+  { id: "bunker", name: "Bunker Selado", desc: "Longe e perigoso. Lá dentro pode estar o rádio da estrada.", secs: 150, risk: 0.55, lootMult: 7, focus: "energia", mapX: 82, mapY: 21, angle: 5.6, project: "radio" },
 ];
 
 // ---------- eventos de escolha ----------
@@ -1337,9 +1350,9 @@ export function tickGame(s: GameState, dt: number): TickFx {
     s.resources[k] += (prod[k] / CYCLE_SECS) * dt * phaseFactor * (CYCLE_SECS / DAY_SECS) * (s.phase === "dia" ? 1 : 1);
   }
   // Consumo de comida e energia
-  s.resources.comida -= (s.survivors.length * 2.2 * (decreeActive(s, "racionamento") ? 0.65 : decreeActive(s, "festival") ? 1.5 : 1) * (seasonOf(s.day).id === "inverno" ? 1.3 : 1) / CYCLE_SECS) * dt;
-  const energyUse = s.buildings.filter((b) => ["laboratorio", "hospital", "torre"].includes(b.type)).length * 9;
-  s.resources.energia -= (energyUse / CYCLE_SECS) * dt;
+  const use = consumptionPerDay(s);
+  s.resources.comida -= (use.comida / CYCLE_SECS) * dt;
+  s.resources.energia -= (use.energia / CYCLE_SECS) * dt;
   if (s.resources.comida < 0) s.resources.comida = 0;
   if (s.resources.energia < 0) s.resources.energia = 0;
 
@@ -1596,7 +1609,9 @@ export function priceOf(s: GameState, res: ResKey, side: "buy" | "sell"): number
     * (1 + 0.03 * (s.legacy?.["nome-na-estrada"] ?? 0))
     * (seasonOf(s.day).id === "feira" ? 1.1 : 1);
   const base = RES_BASE_PRICE[res] * s.prices[res];
-  return side === "buy" ? (base * 1.26) / (marketBonus * skill) : base * 0.62 * marketBonus * skill;
+  const buy = (base * 1.26) / (marketBonus * skill);
+  // bônus somados não podem fazer a revenda pagar mais que a compra (dinheiro infinito)
+  return side === "buy" ? buy : Math.min(base * 0.62 * marketBonus * skill, buy * 0.9);
 }
 
 export function trade(s: GameState, res: ResKey, side: "buy" | "sell", qty: number): string | null {
@@ -1740,11 +1755,11 @@ function missionMetric(s: GameState, kind: string): number {
 
 const MISSION_DEFS: { kind: string; label: (t: number) => string; target: (day: number) => number }[] = [
   { kind: "zombies", label: (t) => `Abata ${t} zumbis`, target: (d) => Math.round(6 + d * 2.2) },
-  { kind: "upgrade", label: (t) => `Melhore prédios ${t} vez(es)`, target: () => randi(1, 3) },
-  { kind: "build", label: (t) => `Construa ${t} prédio(s) novo(s)`, target: () => 1 },
+  { kind: "upgrade", label: (t) => `Melhore prédios ${t === 1 ? "1 vez" : `${t} vezes`}`, target: () => randi(1, 3) },
+  { kind: "build", label: () => "Construa 1 prédio novo", target: () => 1 },
   { kind: "trades", label: (t) => `Feche ${t} negócios no comércio`, target: () => randi(2, 5) },
-  { kind: "expeditions", label: (t) => `Complete ${t} expedição(ões)`, target: () => randi(1, 2) },
-  { kind: "recruit", label: (t) => `Receba ${t} morador(es) novo(s)`, target: () => 1 },
+  { kind: "expeditions", label: (t) => `Complete ${t === 1 ? "1 expedição" : `${t} expedições`}`, target: () => randi(1, 2) },
+  { kind: "recruit", label: () => "Receba 1 morador novo", target: () => 1 },
 ];
 
 export function generateMissions(s: GameState) {

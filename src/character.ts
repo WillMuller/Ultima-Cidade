@@ -4,7 +4,7 @@
 // profissão. Zumbis e o Colosso usam a mesma base com visual apodrecido.
 // O retrato do painel de Pessoas é renderizado da própria miniatura 3D.
 import * as THREE from "three";
-import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { mergeAny } from "./merge";
 import { ROLE_COLOR, type Role, type Survivor } from "./game";
 
 export function hashSeed(text: string): number {
@@ -288,41 +288,59 @@ function roleGear(
 }
 
 
-/**
- * Funde os meshes filhos diretos de um grupo por material (menos draw calls,
- * mesma aparência). Subgrupos animados ficam intactos. `keep` preserva peças
- * que precisam animar sozinhas (bandeira, lâmina, cone de luz...).
- */
-export function mergeStaticChildren(group: THREE.Group, keep?: Set<THREE.Object3D>) {
-  const byMat = new Map<string, { mat: THREE.Material; geos: THREE.BufferGeometry[]; cast: boolean }>();
-  const remove: THREE.Object3D[] = [];
-  for (const child of [...group.children]) {
-    if (!(child instanceof THREE.Mesh) || keep?.has(child)) continue;
-    child.updateMatrix();
-    const cloned = child.geometry.clone().applyMatrix4(child.matrix);
-    const geo = cloned.index ? cloned.toNonIndexed() : cloned;
-    if (geo !== cloned) cloned.dispose();
-    const material = child.material as THREE.Material;
-    const key = material.uuid;
-    let bucket = byMat.get(key);
-    if (!bucket) {
-      bucket = { mat: material, geos: [], cast: false };
-      byMat.set(key, bucket);
+// Um material só para todo mundo: cor, aspereza, metal e brilho de cada peça
+// vão gravados nos vértices. Cada figura vira 6 malhas em vez de umas 16.
+const figureMat = new THREE.MeshStandardMaterial({ vertexColors: true });
+figureMat.userData.shared = true;
+figureMat.customProgramCacheKey = () => "miniatura";
+figureMat.onBeforeCompile = (shader) => {
+  shader.vertexShader = shader.vertexShader
+    .replace("#include <common>", "#include <common>\nattribute vec3 surf;\nvarying vec3 vSurf;")
+    .replace("#include <begin_vertex>", "#include <begin_vertex>\nvSurf = surf;");
+  shader.fragmentShader = shader.fragmentShader
+    .replace("#include <common>", "#include <common>\nvarying vec3 vSurf;")
+    .replace("#include <roughnessmap_fragment>", "float roughnessFactor = vSurf.x;")
+    .replace("#include <metalnessmap_fragment>", "float metalnessFactor = vSurf.y;")
+    .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += vColor * vSurf.z;");
+};
+
+/** Funde tudo que é fixo dentro de uma parte do corpo (inclusive o acessório na mão). */
+function bakePart(part: THREE.Group, animated: Set<THREE.Object3D>) {
+  const geos: THREE.BufferGeometry[] = [];
+  const visit = (o: THREE.Object3D, parent: THREE.Matrix4) => {
+    o.updateMatrix();
+    const matrix = parent.clone().multiply(o.matrix);
+    if (o instanceof THREE.Mesh) {
+      const m = o.material as THREE.MeshStandardMaterial;
+      const g = (o.geometry as THREE.BufferGeometry).clone().applyMatrix4(matrix);
+      const n = g.getAttribute("position").count;
+      const color = new Float32Array(n * 3), surf = new Float32Array(n * 3);
+      const glow = m.emissive.r + m.emissive.g + m.emissive.b > 0 ? m.emissiveIntensity : 0;
+      for (let i = 0; i < n; i++) {
+        m.color.toArray(color, i * 3);
+        surf[i * 3] = m.roughness; surf[i * 3 + 1] = m.metalness; surf[i * 3 + 2] = glow;
+      }
+      g.setAttribute("color", new THREE.BufferAttribute(color, 3));
+      g.setAttribute("surf", new THREE.BufferAttribute(surf, 3));
+      g.deleteAttribute("uv");
+      geos.push(g);
+      o.geometry.dispose();
+      m.dispose();
     }
-    bucket.geos.push(geo);
-    bucket.cast = bucket.cast || child.castShadow;
-    remove.push(child);
-    child.geometry.dispose();
+    for (const c of o.children) visit(c, matrix);
+  };
+  for (const child of [...part.children]) {
+    if (animated.has(child)) continue;
+    visit(child, new THREE.Matrix4());
+    part.remove(child);
   }
-  for (const child of remove) group.remove(child);
-  for (const bucket of byMat.values()) {
-    const merged = bucket.geos.length === 1 ? bucket.geos[0] : mergeGeometries(bucket.geos, false);
-    if (!merged) continue;
-    const m = new THREE.Mesh(merged, bucket.mat);
-    m.castShadow = bucket.cast;
-    m.receiveShadow = true;
-    group.add(m);
-  }
+  const merged = mergeAny(geos);
+  for (const g of geos) if (g !== merged) g.dispose();
+  if (!merged) return;
+  const m = new THREE.Mesh(merged, figureMat);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  part.add(m);
 }
 
 export interface FigureOpts {
@@ -483,12 +501,8 @@ export function buildFigure(
     torso.add(core);
   }
 
-  mergeStaticChildren(legL);
-  mergeStaticChildren(legR);
-  mergeStaticChildren(armL);
-  mergeStaticChildren(armR);
-  mergeStaticChildren(head);
-  mergeStaticChildren(torso);
+  const animated = new Set<THREE.Object3D>([armL, armR, head]);
+  for (const part of [legL, legR, armL, armR, head, torso]) bakePart(part, animated);
   const scale = (opts.boss ? 2.35 : 1.12) * app.height;
   group.scale.setScalar(scale);
   return { group, torso, head, armL, armR, legL, legR, zombie, scale };
@@ -527,9 +541,8 @@ export function disposeFigure(fig: Figure) {
   fig.group.traverse((o) => {
     if (o instanceof THREE.Mesh) {
       o.geometry.dispose();
-      const m = o.material;
-      if (Array.isArray(m)) m.forEach((x) => x.dispose());
-      else m.dispose();
+      const m = o.material as THREE.Material;
+      if (!m.userData.shared) m.dispose();
     }
   });
 }
@@ -539,8 +552,11 @@ let portraitRenderer: THREE.WebGLRenderer | null = null;
 const portraitCache = new Map<string, string>();
 let portraitFailed = false;
 
+const portraitKey = (sv: Survivor) => `${sv.id}:${sv.name}:${sv.role}:${sv.hue}`;
+export const cachedPortrait = (sv: Survivor) => portraitCache.get(portraitKey(sv)) ?? null;
+
 export function portraitUrl(sv: Survivor): string | null {
-  const key = `${sv.id}:${sv.name}:${sv.role}:${sv.hue}`;
+  const key = portraitKey(sv);
   const hit = portraitCache.get(key);
   if (hit) return hit;
   if (portraitFailed) return null;
