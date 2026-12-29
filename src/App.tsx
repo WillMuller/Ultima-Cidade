@@ -2,32 +2,53 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExtern
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Gauge, LocateFixed, Minus, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
 import { api } from "./api";
-import type { CamControls, GraphicsQuality } from "./City3D";
+import type { CamControls, GraphicsQuality, HeroEvent } from "./City3D";
 import {
   BUILDINGS,
-  EVENTS,
   RES_KEYS,
   RES_LABEL,
-  ROLE_LABEL,
   applyEventChoice,
   applyOffline,
   consumptionPerDay,
+  currentEvent,
   fmt,
   missionProgress,
   newGame,
   normalizeState,
   productionPerDay,
   tickGame,
+  wallMax,
   type GameState,
 } from "./game";
+import { canArm, type GunId } from "./arsenal";
+import { roleName } from "./gate";
+import { VILAS, captivesTotal, raidTonight } from "./neighbors";
+import {
+  giveOrder,
+  magOf,
+  nextGun,
+  nightWon,
+  orderBlock,
+  rebuildAfterFall,
+  reloadGun,
+  saveDawn,
+  switchGun,
+  takeSecondChance,
+  type OrderId,
+} from "./night";
+import { Amanhecer } from "./ui/Amanhecer";
 import { Estado } from "./ui/Estado";
 import { Evento } from "./ui/Evento";
+import { ORDER_KEY, Ordens } from "./ui/Ordens";
 import { ORDEM, Placas, SECOES, type Aviso, type Secao } from "./ui/Placas";
+import { Queda } from "./ui/Queda";
 import { TelaInicial } from "./ui/TelaInicial";
 import { RES_ICON, RES_ICON_COLOR, amberBtn } from "./ui/comum";
 import { CityPanel } from "./ui/paineis/Cidade";
 import { HeroPanel, type AbaHeroi } from "./ui/paineis/Heroi";
 import { TradePanel } from "./ui/paineis/Comercio";
+import { DefensePanel, type AbaDefesa } from "./ui/paineis/Defesa";
+import type { AbaPessoas } from "./ui/paineis/Pessoas";
 import { playSound, type SoundKind } from "./ui/som";
 
 const City3D = lazy(() => import("./City3D").then((m) => ({ default: m.City3D })));
@@ -41,7 +62,8 @@ type Panel = Secao | "predio" | "morador" | null;
 const PANEL_TITLES: Record<Exclude<Panel, null>, string> = {
   cidade: "Cidade",
   construir: "Construir",
-  pessoas: "Moradores",
+  defesa: "Defesa",
+  pessoas: "Pessoas",
   comercio: "Comércio",
   heroi: "Herói e pesquisas",
   predio: "Prédio",
@@ -52,7 +74,10 @@ const PANEL_W = 436;
 
 const TUTORIAL = [
   "Arraste para girar a câmera; a roda do mouse ou a pinça aproximam. Escolha um prédio para ver detalhes, ou uma placa amarela para construir ali.",
-  "De dia sua gente produz e comercia. À noite a horda ataca a muralha — torres e guardas defendem. Reforce antes do escurecer!",
+  "De dia sua gente produz e comercia. À noite a horda ataca a muralha em três levas. Se ela cair, moradores podem morrer: reforce antes de escurecer!",
+  "Você também luta: à noite, toque nos zumbis para atirar e use as ordens embaixo. Se alguém ficar cercado, corra para salvar.",
+  "Quem chega espera no portão até você decidir, em Pessoas. A maioria é gente boa; alguns roubam, espionam ou escondem uma mordida. Faça perguntas.",
+  "Há outras vilas lá fora, e nem todas querem paz. Se vier um ultimato, você paga, negocia ou defende o portão. A placa Defesa cuida das armas e dos vizinhos.",
   "No Comércio os moradores vendem o excedente e caravanas trazem ofertas e gente nova. Preços mudam todo dia.",
   "Expedições, missões, talentos e pesquisas sem fim: a cidade evolui para sempre, de Acampamento a Última Cidade.",
   "De dia os escoteiros preveem a horda da noite e o clima rende bônus. Prédios vizinhos que se ajudam produzem até +36% — planeje o bairro!",
@@ -77,8 +102,21 @@ function storageSet(key: string, value: string) {
   }
 }
 
+const GATE_NEWS =
+  "Novidades na estrada, líder. Agora existem outras vilas, e algumas vêm saquear. Quem quer morar aqui espera no portão até você decidir: nem todo mundo diz a verdade. Na placa Defesa você melhora as armas e cuida dos vizinhos.";
+/** Som de cada arma do líder. */
+const GUN_SOUND: Record<GunId, SoundKind> = {
+  carabina: "gun", escopeta: "escopeta", besta: "besta", metralhadora: "rajada", granadas: "granada",
+};
+
+const NIGHT_NEWS =
+  "A noite mudou, líder. Agora, se a muralha cair, moradores podem morrer. Mas você também luta: toque nos zumbis para atirar e use as ordens. Reforçamos a muralha para você começar.";
+
 /** A placa a que cada painel pertence: prédio é de Construir, morador é de Pessoas. */
 const sectionOf = (p: Panel): Secao | null => (p === "predio" ? "construir" : p === "morador" ? "pessoas" : p);
+
+/** Ritmo do tempo: mirando o fogo quase para; com a horda vencida, a manhã chega logo. */
+const paceOf = (s: GameState, aiming: boolean) => (aiming ? 0.25 : nightWon(s) ? 4 : 1);
 
 function useMedia(query: string): boolean {
   return useSyncExternalStore(
@@ -112,6 +150,8 @@ export function App() {
   const [selectedSurvivorId, setSelectedSurvivorId] = useState<number | null>(null);
   const [paused, setPaused] = useState(false);
   const [speed, setSpeed] = useState(1);
+  const daySpeedRef = useRef(0); // velocidade para retomar de manhã
+  const [aiming, setAiming] = useState(false); // escolhendo onde o fogo cai
   const [soundOn, setSoundOn] = useState(() => storageGet("uc-sound") !== "off");
   const [graphics, setGraphics] = useState<GraphicsQuality>(() => {
     const v = storageGet("uc-graphics");
@@ -139,12 +179,21 @@ export function App() {
     [soundOn],
   );
 
+  const newsRef = useRef<string | null>(null);
   const parseSave = useCallback((raw: string | null | undefined): GameState | null => {
     if (!raw) return null;
     try {
       const parsed = JSON.parse(raw) as GameState;
       if (parsed && parsed.version === 1 && Array.isArray(parsed.buildings)) {
-        return normalizeState(parsed);
+        const beforeNightUpdate = !parsed.fallen, beforeGateUpdate = !parsed.vilas;
+        const s = normalizeState(parsed);
+        if (beforeNightUpdate) {
+          // cidade de antes das mortes: começa a fase nova com a muralha inteira
+          s.wallHp = wallMax(s);
+          saveDawn(s);
+          newsRef.current = NIGHT_NEWS;
+        } else if (beforeGateUpdate) newsRef.current = GATE_NEWS;
+        return s;
       }
     } catch {
       /* save ilegível: começa uma cidade nova */
@@ -156,7 +205,7 @@ export function App() {
     stateRef.current = s;
     if (isNew) {
       setWelcome(
-        "O mundo acabou lá fora. Aqui dentro, vocês são a última cidade. Cuide das pessoas, reforce a muralha, comercie, explore as ruínas — e evolua para sempre.",
+        "O mundo acabou lá fora. Aqui dentro, vocês são a última cidade. Cuide da sua gente, arme a muralha e escolha bem quem entra: os mortos vêm à noite, e as outras vilas também.",
       );
       dirtyRef.current = true;
     } else {
@@ -166,6 +215,7 @@ export function App() {
           setWelcome(offline);
           dirtyRef.current = true;
         } else setWelcome("Sua cidade continua de pé, líder. A noite vem aí — confira a muralha e as torres.");
+        if (newsRef.current) setWelcome(newsRef.current);
       } catch {
         /* progresso offline é bônus; nunca impede de abrir */
       }
@@ -217,7 +267,7 @@ export function App() {
     } catch {
       offline = null;
     }
-    setWelcome(offline ?? "Sua cidade salva foi carregada. Bem-vindo de volta, líder.");
+    setWelcome(newsRef.current ?? offline ?? "Sua cidade salva foi carregada. Bem-vindo de volta, líder.");
     dirtyRef.current = true;
     setFrame((f) => f + 1);
   }, [saveQuery.isPending, saveQuery.data, parseSave]);
@@ -242,15 +292,34 @@ export function App() {
     if (!ready) return;
     const iv = setInterval(() => {
       const s = stateRef.current;
-      if (!s || paused || welcome) return; // o tempo só corre com o jogador dentro da cidade
-      const fx = tickGame(s, 0.2 * speed);
+      // o tempo só corre com o jogador dentro da cidade e olhando para ela
+      if (!s || paused || welcome || document.hidden || s.fall) return;
+      const reloading = () => (s.wave ? magOf(s).reload : 0) > 0;
+      const loading = reloading(),
+        gun = s.gun,
+        wasDay = s.phase === "dia";
+      const fx = tickGame(s, Math.min(1.6, 0.2 * speed * paceOf(s, aiming)));
+      if (loading && s.wave && gun === s.gun && !reloading()) sound("reload");
+      if (aiming && s.phase === "dia") setAiming(false);
+      if (wasDay && s.phase === "noite" && speed > 1) {
+        // a noite se joga a 1×; de manhã o ritmo do dia volta
+        daySpeedRef.current = speed;
+        setSpeed(1);
+      } else if (!wasDay && s.phase === "dia" && daySpeedRef.current) {
+        setSpeed(daySpeedRef.current);
+        daySpeedRef.current = 0;
+      }
       for (const text of fx.toasts) pushToast(text);
       if (fx.sound) sound(fx.sound);
       dirtyRef.current = true;
+      if (s.fall) {
+        setAiming(false);
+        saveNow();
+      }
       setFrame((f) => f + 1);
     }, 200);
     return () => clearInterval(iv);
-  }, [ready, paused, welcome, speed, pushToast, sound]);
+  }, [ready, paused, welcome, speed, aiming, pushToast, sound, saveNow]);
 
   useEffect(() => {
     if (!ready) return;
@@ -268,50 +337,20 @@ export function App() {
   }, [ready, saveNow]);
 
   const [heroTab, setHeroTab] = useState<AbaHeroi | undefined>(undefined);
+  const [defenseTab, setDefenseTab] = useState<AbaDefesa | undefined>(undefined);
+  const [peopleTab, setPeopleTab] = useState<AbaPessoas | undefined>(undefined);
   const toggleSection = useCallback((id: Secao) => {
     setHeroTab(undefined);
+    setDefenseTab(undefined);
+    setPeopleTab(undefined);
     setPanel((p) => (sectionOf(p) === id ? null : id));
   }, []);
   // o prédio leva ao painel que cuida dele (laboratório → pesquisas)
-  const openFromBuilding = useCallback((id: Secao) => {
+  const openFromBuilding = useCallback((id: Secao, type?: string) => {
     setHeroTab(id === "heroi" ? "pesquisas" : undefined);
+    setDefenseTab(type === "muralha" ? "muralha" : "armas");
     setPanel(id);
   }, []);
-
-  // teclado (desktop): setas giram, +/- aproximam, espaço pausa, 1 a 5 abrem os painéis
-  const inMenuRef = useRef(true);
-  inMenuRef.current = !!welcome;
-  useEffect(() => {
-    let tabbing = false; // a pessoa está andando pelos botões com Tab?
-    const onPointer = () => {
-      tabbing = false;
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Tab") tabbing = true;
-      const el = e.target instanceof HTMLElement ? e.target : null;
-      // na tela inicial, num evento ou num campo, as teclas são deles
-      if (inMenuRef.current || stateRef.current?.pendingEvent || (el?.closest("select, input") && e.key !== "Escape")) return;
-      if (e.key === "ArrowLeft") controlsRef.current?.rotate(0.35);
-      else if (e.key === "ArrowRight") controlsRef.current?.rotate(-0.35);
-      else if (e.key === "+" || e.key === "=") controlsRef.current?.zoom(0.85);
-      else if (e.key === "-") controlsRef.current?.zoom(1.18);
-      else if (e.key === " ") {
-        // com Tab, espaço aperta o botão em foco; depois de um clique, pausa o jogo
-        const button = el?.closest("button");
-        if (button && tabbing) return;
-        button?.blur();
-        e.preventDefault();
-        setPaused((p) => !p);
-      } else if (e.key === "Escape") setPanel(null);
-      else if (/^[1-5]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) toggleSection(ORDEM[Number(e.key) - 1]!);
-    };
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("pointerdown", onPointer, true);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("pointerdown", onPointer, true);
-    };
-  }, [toggleSection]);
 
   const act = useCallback(
     (fn: (s: GameState) => string | null, okSound: SoundKind = "build") => {
@@ -329,6 +368,103 @@ export function App() {
     },
     [pushToast, sound],
   );
+  /** Outra cidade, ou o mesmo dia de novo: nada do que estava aberto ou escrito na tela vale mais. */
+  const startOver = useCallback(
+    (fn: (s: GameState) => string | null, okSound: SoundKind) => {
+      setPanel(null);
+      setSelectedPlot(null);
+      setSelectedSurvivorId(null);
+      setToasts([]);
+      if (daySpeedRef.current) setSpeed(daySpeedRef.current);
+      daySpeedRef.current = 0;
+      act(fn, okSound);
+    },
+    [act],
+  );
+
+  // ---- a noite: tiros e ordens ----
+  const onHero = useCallback(
+    (event: HeroEvent, gun: GunId) => {
+      if (event === "shot" || event === "head" || event === "kill") sound(GUN_SOUND[gun]);
+      if (event !== "shot") sound(event);
+      dirtyRef.current = true;
+      setFrame((f) => f + 1);
+    },
+    [sound],
+  );
+  const shoot = useCallback((holding: boolean) => {
+    const s = stateRef.current;
+    if (s?.wave && !(holding && magOf(s).reload > 0)) controlsRef.current?.shootNearest();
+  }, []);
+  const order = useCallback(
+    (id: OrderId) => {
+      const s = stateRef.current;
+      if (!s?.wave) return;
+      if (id !== "fogo" || orderBlock(s, id)) act((st) => giveOrder(st, id), id);
+      else if (!aiming) setAiming(true);
+      else {
+        // segunda vez no mesmo botão: joga onde a horda está mais junta
+        setAiming(false);
+        act((st) => giveOrder(st, id, controlsRef.current?.densest()), id);
+      }
+    },
+    [act, aiming],
+  );
+  const throwFire = useCallback(
+    (at: { x: number; z: number }) => {
+      setAiming(false);
+      act((st) => giveOrder(st, "fogo", at), "fogo");
+    },
+    [act],
+  );
+
+  // teclado (desktop): setas giram, +/- aproximam, espaço pausa, 1 a 6 abrem os painéis;
+  // à noite, F atira, R recarrega, Q troca de arma e Z X C V dão as ordens
+  const inMenuRef = useRef(true);
+  inMenuRef.current = !!welcome;
+  useEffect(() => {
+    let tabbing = false; // a pessoa está andando pelos botões com Tab?
+    const onPointer = () => {
+      tabbing = false;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Tab") tabbing = true;
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      // na tela inicial, num evento ou num campo, as teclas são deles
+      const s = stateRef.current;
+      if (inMenuRef.current || s?.pendingEvent || s?.fall || (el?.closest("select, input") && e.key !== "Escape")) return;
+      const key = e.key.toLowerCase();
+      if (s?.wave && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const id = (Object.keys(ORDER_KEY) as OrderId[]).find((o) => ORDER_KEY[o] === key);
+        if (key === "f") return shoot(e.repeat);
+        if (key === "r") return act(reloadGun, "empty");
+        if (key === "q") return e.repeat ? undefined : act(nextGun, "reload");
+        if (id) return e.repeat ? undefined : order(id);
+      }
+      if (e.key === "ArrowLeft") controlsRef.current?.rotate(0.35);
+      else if (e.key === "ArrowRight") controlsRef.current?.rotate(-0.35);
+      else if (e.key === "+" || e.key === "=") controlsRef.current?.zoom(0.85);
+      else if (e.key === "-") controlsRef.current?.zoom(1.18);
+      else if (e.key === " ") {
+        // com Tab, espaço aperta o botão em foco; depois de um clique, pausa o jogo
+        const button = el?.closest("button");
+        if (button && tabbing) return;
+        button?.blur();
+        e.preventDefault();
+        setPaused((p) => !p);
+      } else if (e.key === "Escape") {
+        if (aiming) setAiming(false);
+        else setPanel(null);
+      }
+      else if (/^[1-6]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) toggleSection(ORDEM[Number(e.key) - 1]!);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointer, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointer, true);
+    };
+  }, [toggleSection, act, order, shoot, aiming]);
 
   const selectSurvivor = useCallback(
     (id: number, x: number, z: number) => {
@@ -340,6 +476,14 @@ export function App() {
     },
     [sound],
   );
+
+  /** Tocou em quem espera no portão: abre a conversa. */
+  const selectNewcomer = useCallback(() => {
+    setPeopleTab("portao");
+    setSelectedPlot(null);
+    setPanel("pessoas");
+    sound("knock");
+  }, [sound]);
 
   const selectPlot = useCallback(
     (plot: number | null) => {
@@ -380,28 +524,36 @@ export function App() {
   const prod = productionPerDay(s);
   const use = consumptionPerDay(s);
   const selectedBuilding = selectedPlot !== null ? s.buildings.find((b) => b.plot === selectedPlot) : undefined;
-  const pendingEvent = s.pendingEvent ? EVENTS.find((e) => e.id === s.pendingEvent) : undefined;
+  const pendingEvent = currentEvent(s);
   const selectedSurvivor = selectedSurvivorId !== null ? s.survivors.find((x) => x.id === selectedSurvivorId) : undefined;
   const panelTitle =
     panel === "predio" && selectedBuilding
       ? `${BUILDINGS[selectedBuilding.type].name}, nível ${selectedBuilding.level}`
       : panel === "morador" && selectedSurvivor
-        ? `${selectedSurvivor.name}, ${ROLE_LABEL[selectedSurvivor.role].toLowerCase()}`
+        ? `${selectedSurvivor.name}, ${roleName(selectedSurvivor).toLowerCase()}`
         : panel
           ? PANEL_TITLES[panel]
           : "";
   const title = !!welcome;
+  const fighting = !!s.wave && !title && !s.fall;
   const secao = sectionOf(panel);
   const idle = s.survivors.filter((x) => !x.buildingId && !x.away).length;
+  const waiting = s.gate.filter((n) => !n.held).length, taken = captivesTotal(s), raid = raidTonight(s) ? s.threat : null;
   const done = s.missions.filter((m) => !m.claimed && missionProgress(s, m) >= m.target).length;
   const avisos: Partial<Record<Secao, Aviso>> = {
     ...(done && { cidade: { curto: String(done), texto: done === 1 ? "1 missão concluída" : `${done} missões concluídas` } }),
-    ...(idle && {
-      pessoas: {
-        curto: String(Math.min(9, idle)),
-        texto: idle === 1 ? "1 morador sem trabalho" : `${idle} moradores sem trabalho`,
-      },
-    }),
+    ...(raid
+      ? { defesa: { curto: "!", texto: `${VILAS[raid.from].name} atacam esta noite` } }
+      : taken
+        ? { defesa: { curto: String(Math.min(9, taken)), texto: taken === 1 ? "1 morador preso em outra vila" : `${taken} moradores presos em outra vila` } }
+        : !s.stats.arms && canArm(s)
+          ? { defesa: { curto: "+", texto: "Já dá para melhorar uma arma" } }
+          : null),
+    ...(waiting
+      ? { pessoas: { curto: "?", texto: waiting === 1 ? "1 pessoa espera no portão" : `${waiting} pessoas esperam no portão` } }
+      : idle
+        ? { pessoas: { curto: String(Math.min(9, idle)), texto: idle === 1 ? "1 morador sem trabalho" : `${idle} moradores sem trabalho` } }
+        : null),
     ...(s.caravan && { comercio: { curto: "!", texto: "Caravana na cidade" } }),
     ...(s.hero.points > 0 && {
       heroi: {
@@ -410,13 +562,16 @@ export function App() {
       },
     }),
   };
+  const showReport = !!s.report && s.phase === "dia" && s.phaseT < 26 && !panel;
+  // a cena anda no mesmo ritmo do jogo
+  const pace = title || s.fall ? 1 : paused ? 0 : speed * paceOf(s, aiming);
   // a cidade se recentraliza no espaço que a interface deixa livre
   const inset = title
     ? wide
       ? { left: window.innerWidth * 0.52, right: 0, bottom: 0 }
       : { left: 0, right: 0, bottom: window.innerHeight * 0.5 }
     : wide
-      ? { left: panel ? 320 : 0, right: panel ? PANEL_W + 80 : 0, bottom: 0 }
+      ? { left: panel ? 320 : 0, right: panel ? PANEL_W + 80 : 0, bottom: fighting ? 70 : 0 }
       : { left: 0, right: 0, bottom: panel ? window.innerHeight * 0.5 : 0 };
   const cycleGraphics = () => {
     const next: GraphicsQuality = graphics === "auto" ? "alto" : graphics === "alto" ? "economico" : "auto";
@@ -440,8 +595,13 @@ export function App() {
             selectedPlot={selectedPlot}
             onSelectPlot={selectPlot}
             onSelectSurvivor={selectSurvivor}
+            onSelectNewcomer={selectNewcomer}
             controlsRef={controlsRef}
             onShoot={() => sound("shot")}
+            onHero={onHero}
+            aiming={aiming}
+            onThrow={throwFire}
+            pace={pace}
             quality={graphics}
             cinematic={title}
             inset={inset}
@@ -489,8 +649,12 @@ export function App() {
                 speed={speed}
                 paused={paused}
                 compact={!wide && !!panel}
+                small={!wide}
                 onPause={() => setPaused((p) => !p)}
-                onSpeed={() => setSpeed((v) => (v === 1 ? 2 : v === 2 ? 4 : 1))}
+                onSpeed={() => {
+                  daySpeedRef.current = 0;
+                  setSpeed((v) => (v === 1 ? 2 : v === 2 ? 4 : 1));
+                }}
               />
             </div>
           </header>
@@ -515,7 +679,12 @@ export function App() {
                 fn: () => controlsRef.current?.rotate(-0.55),
                 wideOnly: true,
               },
-              { label: "Centralizar câmera", icon: LocateFixed, fn: () => controlsRef.current?.reset() },
+              {
+                label: fighting ? "Voltar a câmera para a luta" : "Centralizar câmera",
+                icon: LocateFixed,
+                fn: () => controlsRef.current?.reset(),
+                night: true,
+              },
               {
                 label: soundOn ? "Desligar sons" : "Ligar sons",
                 icon: soundOn ? Volume2 : VolumeX,
@@ -529,22 +698,46 @@ export function App() {
                 icon: Gauge,
                 fn: cycleGraphics,
               },
-            ].map(({ label, icon: Icon, fn, wideOnly }) => (
+            ].map(({ label, icon: Icon, fn, wideOnly, night }) => (
               <button
                 key={label}
                 type="button"
                 aria-label={label}
                 title={label}
                 onClick={fn}
-                className={`icone-hud ${wideOnly ? "hidden mesa:grid" : ""}`}
+                // no celular, durante a luta, fica só o botão que volta para a horda
+                className={`icone-hud ${wideOnly ? "hidden mesa:grid" : fighting && !wide && !night ? "!hidden" : ""}`}
               >
                 <Icon className="h-5 w-5" />
               </button>
             ))}
           </div>
 
+          {/* a noite: gatilho e ordens; no celular, um painel aberto ocupa o lugar */}
+          {fighting && (wide || !panel) && (
+            <Ordens
+              s={s}
+              aiming={aiming}
+              left={wide ? (panel ? 316 : 200) : 0}
+              right={wide ? (panel ? PANEL_W + 84 : 200) : 0}
+              onShoot={shoot}
+              onReload={() => act(reloadGun, "empty")}
+              onGun={(id) => act((st) => switchGun(st, id), "reload")}
+              onOrder={order}
+              onCancelAim={() => setAiming(false)}
+              onDefend={(id) => controlsRef.current?.defend(id)}
+            />
+          )}
+
+          {/* balanço da noite, na manhã seguinte */}
+          {showReport && (
+            <div className="absolute inset-x-2 bottom-24 z-20 mx-auto max-w-lg largo:bottom-5">
+              <Amanhecer s={s} act={act} />
+            </div>
+          )}
+
           {/* tutorial */}
-          {!panel && s.tutorial < TUTORIAL.length && (
+          {!panel && !fighting && !showReport && s.tutorial < TUTORIAL.length && (
             <div className="absolute inset-x-2 bottom-24 z-20 mx-auto max-w-lg largo:bottom-5">
               <div className="abre rounded-lg bg-[var(--refletivo)] p-4 text-[#1c201f] shadow-[0_8px_28px_rgb(0_0_0/0.4)]">
                 <p className="font-medium leading-snug">{TUTORIAL[s.tutorial]}</p>
@@ -645,6 +838,8 @@ export function App() {
                   )}
                   {panel === "pessoas" && (
                     <PeoplePanel
+                      key={peopleTab}
+                      inicial={peopleTab}
                       s={s}
                       act={act}
                       onOpenSurvivor={(id) => {
@@ -653,6 +848,7 @@ export function App() {
                       }}
                     />
                   )}
+                  {panel === "defesa" && <DefensePanel key={defenseTab} inicial={defenseTab} s={s} act={act} />}
                   {panel === "comercio" && <TradePanel s={s} act={act} />}
                   {panel === "heroi" && (
                     <HeroPanel
@@ -690,7 +886,7 @@ export function App() {
 
       {/* avisos */}
       <div
-        className="pointer-events-none absolute inset-x-0 top-60 z-40 flex flex-col items-center gap-1.5 px-4 largo:top-20"
+        className={`pointer-events-none absolute inset-x-0 z-40 flex flex-col items-center gap-1.5 px-4 largo:top-20 [@media(max-height:500px)]:largo:pl-72 [@media(max-height:500px)]:largo:pr-48 ${fighting ? "top-44" : "top-60"}`}
         aria-live="polite"
       >
         {paused && !title && (
@@ -717,8 +913,17 @@ export function App() {
         />
       )}
 
-      {pendingEvent && !welcome && (
+      {s.fall && !welcome && (
+        <Queda
+          s={s}
+          onReturn={() => startOver(takeSecondChance, "dawn")}
+          onRebuild={() => startOver(rebuildAfterFall, "build")}
+        />
+      )}
+
+      {pendingEvent && !welcome && !s.fall && (
         <Evento
+          s={s}
           event={pendingEvent}
           onChoose={(i) => {
             const st = stateRef.current;

@@ -22,11 +22,22 @@ import {
   hordeApproachAngle, noiseLevel, plotPosition, seasonOf, wallMax, weatherOfDay,
   type Building, type GameState,
 } from "./game";
-import { buildFigure, disposeFigure, poseFigure, rngFrom, type Figure } from "./character";
+import { rngFrom } from "./appearance";
+import { GUNS, SLOT_TOWER, mountsOn, towerAngle, type GunId } from "./arsenal";
+import { buildFigure, disposeFigure, poseCornered, poseFigure, poseHauled, poseLeader, type Figure } from "./character";
+import {
+  FIRE_RADIUS, HAUL_SECS, ROAD_ANGLE, RUN_SECS, autoAim, dropSiege, heroBurn, heroShot, heroSplash, levaAngle, presentNow, settleInside, siegeContact,
+} from "./night";
+import { raidTonight, type VilaId } from "./neighbors";
+import { buildRubble, createAim, createFires, createFlare, createLeader, createMarks, turnTo } from "./nightfx";
+import {
+  BOOTH, buildCheckpoint, buildDynamite, buildTruck, createBadges, createBlasts, createMounts, disposeTruck, queueSpot,
+  rollTruck, wreckTruck, type Truck,
+} from "./warfx";
 import { mergeAcross, mergeStaticChildren } from "./merge";
 import {
   buildSignTexture, canopyGeometry, facadeBox, facadeTextures, flowerGeometry, grassTuftGeometry, hordeSignTexture, makeCitySign,
-  pineGeometry, raggedDiscMask, snowAmount, windTime, withSnow, withWind,
+  nearFade, pineGeometry, raggedDiscMask, snowAmount, windTime, withNearFade, withSnow, withWind,
 } from "./scenery";
 import { freeSpot, steerAround, type Obstacle } from "./movement";
 import { getTextures, pbrMaps, tiled, type PbrKey, type TexSet } from "./textures";
@@ -40,12 +51,24 @@ export interface CamControls {
   reset: () => void;
   focusPlot: (plot: number | null) => void;
   focusPoint: (x: number, z: number) => void;
+  /** Tiro no zumbi mais perto do líder (tecla F e botão de atirar). */
+  shootNearest: () => void;
+  /** Leva a câmera até um morador cercado; os próximos tiros vão em quem o ataca. */
+  defend: (survivorId: number) => void;
+  /** Onde a horda está mais junta: o melhor lugar para o fogo. */
+  densest: () => { x: number; z: number };
 }
+
+/** O que o líder acabou de fazer, para o som e a interface. */
+export type HeroEvent = "shot" | "head" | "kill" | "empty" | "burn" | "blast";
 
 export const wallRadiusFor = (plots: number) => (plots > 16 ? 20.4 : 15.6);
 const GATE_ANGLE = Math.PI / 2;
 /** Distância angular até o portão (0 = bem na frente dele). */
 const gateGap = (a: number) => Math.abs(Math.atan2(Math.sin(a - GATE_ANGLE), Math.cos(a - GATE_ANGLE)));
+const inGap = (a: number, gap: number | null, half: number) => gap !== null && Math.abs(turnTo(a, gap)) < half;
+const WALK_R = 0.95; // raio do passadiço, em relação à muralha
+const WALK_DROP = 0.6; // quanto ele fica abaixo do topo: o parapeito cobre as pernas
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 const seeded = (n: number) => {
@@ -159,7 +182,7 @@ function makeMats(): Mats {
     stoneDark: std({ map: tiled(tex.stone, 1.2), ...pbrMaps(tex, "stone", 1.2), color: "#8b9096", roughness: 1 }),
     wood: std({ map: tex.wood, ...pbrMaps(tex, "wood", 1), roughness: 1 }),
     woodDark: std({ map: tex.wood, ...pbrMaps(tex, "wood", 1), color: "#9a7a5c", roughness: 1 }),
-    trunk: std({ map: tex.wood, ...pbrMaps(tex, "wood", 1, 1, 0.8), color: "#7d6248", roughness: 1 }),
+    trunk: withNearFade(std({ map: tex.wood, ...pbrMaps(tex, "wood", 1, 1, 0.8), color: "#7d6248", roughness: 1 })),
     leaf: std({ color: "#5f7a3a", roughness: 1, flatShading: true }),
     leaf2: std({ color: "#7f9446", roughness: 1, flatShading: true }),
     window: std({ color: "#2c3e50", roughness: 0.16, metalness: 0.35, emissive: "#ffb45e", emissiveIntensity: 0, envMapIntensity: 0.7 }),
@@ -176,7 +199,7 @@ function makeMats(): Mats {
     concrete: std({ map: tiled(tex.concrete, 1.4), ...pbrMaps(tex, "concrete", 1.4), roughness: 1 }),
     white: std({ color: "#e8e4da", roughness: 0.85 }),
     red: std({ color: "#b03a3a", roughness: 0.8 }),
-    foliage: withWind(std({ color: "#ffffff", roughness: 0.95, vertexColors: true, flatShading: true }), 0.012),
+    foliage: withNearFade(withWind(std({ color: "#ffffff", roughness: 0.95, vertexColors: true, flatShading: true }), 0.012)),
     buildSign: std({ map: buildSignTexture(), roughness: 0.55, emissive: "#f6c21c", emissiveIntensity: 0.12 }),
     volWarm: makeVolMaterial("#ffc98a"),
     volCool: makeVolMaterial("#c9b8ff"),
@@ -1374,7 +1397,7 @@ function buildEnvironment(mats: Mats): EnvRefs {
 }
 
 // muralha perimetral + portão (reconstruída quando muda nível/integridade)
-function buildWall(mats: Mats, wallH: number, wallPct: number, glows: THREE.Sprite[], cones: THREE.Mesh[]): THREE.Group {
+function buildWall(mats: Mats, wallH: number, wallPct: number, glows: THREE.Sprite[], cones: THREE.Mesh[], gap: number | null, armed: Set<number>): THREE.Group {
   const g = new THREE.Group();
   const wallMat = new THREE.MeshStandardMaterial({
     map: tiled(mats.tex.stone, 1.8),
@@ -1389,11 +1412,14 @@ function buildWall(mats: Mats, wallH: number, wallPct: number, glows: THREE.Spri
   const segMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(segW, 1, 0.66), wallMat, segs);
   const crenMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(segW * 0.52, 0.5, 0.52), wallMat, segs);
   const stakeMesh = new THREE.InstancedMesh(new THREE.ConeGeometry(0.17, 1.8, 7), mats.woodDark, segs);
-  let crenCount = 0, stakeCount = 0;
+  // passadiço de tábuas por dentro, onde ficam o líder e os guardas
+  const plankMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(segW * WALK_R, 0.1, 0.92), mats.wood, segs);
+  const propMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.13, 1, 0.13), mats.woodDark, segs);
+  let crenCount = 0, stakeCount = 0, plankCount = 0, propCount = 0;
   for (let i = 0; i < segs; i++) {
     const a = (i / segs) * Math.PI * 2;
     const x = Math.cos(a) * baseR, z = Math.sin(a) * baseR;
-    if (gateGap(a) < 0.125) {
+    if (gateGap(a) < 0.125 || inGap(a, gap, 0.17)) {
       dummy.position.set(0, -10, 0); dummy.scale.setScalar(0.001); dummy.rotation.set(0, 0, 0);
       dummy.updateMatrix();
       segMesh.setMatrixAt(i, dummy.matrix);
@@ -1420,6 +1446,28 @@ function buildWall(mats: Mats, wallH: number, wallPct: number, glows: THREE.Spri
       stakeMesh.setMatrixAt(stakeCount++, dummy.matrix);
     }
   }
+  for (let i = 0; i < segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    if (gateGap(a) < 0.21 || inGap(a, gap, 0.22)) continue;
+    const r = baseR * WALK_R, y = wallH - WALK_DROP;
+    dummy.position.set(Math.cos(a) * r, y, Math.sin(a) * r);
+    dummy.rotation.set(0, -a + Math.PI / 2, (seeded(i * 2.3) - 0.5) * 0.05);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    plankMesh.setMatrixAt(plankCount++, dummy.matrix);
+    if (i % 3 === 0) {
+      dummy.position.set(Math.cos(a) * (r - 0.38), y / 2, Math.sin(a) * (r - 0.38));
+      dummy.rotation.set(0, -a, 0);
+      dummy.scale.set(1, y, 1);
+      dummy.updateMatrix();
+      propMesh.setMatrixAt(propCount++, dummy.matrix);
+    }
+  }
+  plankMesh.count = plankCount;
+  propMesh.count = propCount;
+  plankMesh.castShadow = plankMesh.receiveShadow = true;
+  g.add(plankMesh, propMesh);
+  if (gap !== null && gateGap(gap) > 0.01) g.add(buildRubble(wallMat, mats.woodDark, gap, baseR));
   crenMesh.count = crenCount;
   stakeMesh.count = stakeCount;
   segMesh.castShadow = segMesh.receiveShadow = true;
@@ -1429,17 +1477,23 @@ function buildWall(mats: Mats, wallH: number, wallPct: number, glows: THREE.Spri
   // torres do perímetro com tocha
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * Math.PI * 2 + 0.39;
+    if (inGap(a, gap, 0.2)) continue;
     const tower = new THREE.Group();
     tower.position.set(Math.cos(a) * baseR, 0, Math.sin(a) * baseR);
     cyl(tower, wallMat, 0, (wallH + 1.15) / 2, 0, 0.82, 0.95, wallH + 1.15, {}, 16);
-    cone(tower, mats.woodDark, 0, wallH + 1.85, 0, 1.22, 1.4, {}, 16);
-    sph(tower, mats.flame, 0, wallH + 1.0, 0, 0.19, { cast: false });
+    if (armed.has(i)) cyl(tower, mats.woodDark, 0, wallH + 1.18, 0, 1.12, 1.02, 0.14, {}, 16); // plataforma para a arma
+    else {
+      cone(tower, mats.woodDark, 0, wallH + 1.85, 0, 1.22, 1.4, {}, 16);
+      sph(tower, mats.flame, 0, wallH + 1.0, 0, 0.19, { cast: false });
+    }
     const glow = glowSprite(mats.tex, "#ff9a3c", 1.9, 0);
     glow.position.set(0, wallH + 1.0, 0);
-    tower.add(glow);
-    glows.push(glow);
+    if (!armed.has(i)) {
+      tower.add(glow);
+      glows.push(glow);
+    }
     mergeStaticChildren(tower);
-    cones.push(lightCone(tower, mats, 0, wallH + 1.0, 0, 1.9, wallH + 1.0));
+    if (!armed.has(i)) cones.push(lightCone(tower, mats, 0, wallH + 1.0, 0, 1.9, wallH + 1.0));
     g.add(tower);
   }
   return g;
@@ -1555,6 +1609,12 @@ interface Agent {
   x: number; z: number; tx: number; tz: number;
   heading: number; phase: number; wait: number; speed: number; moving: boolean;
   fig: Figure;
+  who: string; // id e nome: numa cidade nova, o mesmo id é outra pessoa
+  posted: boolean; // guarda no passadiço
+  lift: number; // altura em que está pisando
+  shelter: "" | "indo" | "dentro"; // o sino tocou
+  gear: number; // equipamento da guarda com que a figura foi montada
+  kick?: number;
 }
 interface Zombie {
   x: number; z: number; angle: number; heading: number; phase: number;
@@ -1562,6 +1622,21 @@ interface Zombie {
   agent: CrowdAgent | null;
   targetKey: string;
   hitTimer: number;
+  rise: number; // 1 = embaixo da terra, 0 = de pé
+  hurt: number; // parte da vida que o líder já tirou
+  hitAt: number;
+  flinch: number;
+  go: boolean; // já pode passar pela brecha
+  prey: number | null; // morador que está cercando
+  roam: { plot: number; side: number; left: number };
+  // gente de outra vila
+  raider: VilaId | null;
+  post: number; // de que distância atira na muralha
+  leaving: boolean; // correndo para a estrada
+  haul: Figure | null; // morador que está levando
+  aimAt: THREE.Vector3;
+  kick: number;
+  truck: Truck | null;
 }
 interface Particle {
   x: number; y: number; z: number; vx: number; vy: number; vz: number;
@@ -1637,13 +1712,24 @@ void main() {
   gl_FragColor = vec4(col, 1.0);
 }`;
 
-export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor, controlsRef, onShoot, quality = "auto", cinematic = false, inset }: {
+export function City3D({
+  stateRef, selectedPlot, onSelectPlot, onSelectSurvivor, onSelectNewcomer, controlsRef, onShoot, onHero, aiming = false, onThrow,
+  pace = 1, quality = "auto", cinematic = false, inset,
+}: {
   stateRef: MutableRefObject<GameState | null>;
   selectedPlot: number | null;
   onSelectPlot: (plot: number | null) => void;
   onSelectSurvivor?: (id: number, x: number, z: number) => void;
+  /** Toque em quem espera no portão. */
+  onSelectNewcomer?: (id: number) => void;
   controlsRef: MutableRefObject<CamControls | null>;
   onShoot?: () => void;
+  onHero?: (event: HeroEvent, gun: GunId) => void;
+  /** Escolhendo onde o fogo cai: o próximo toque no chão decide. */
+  aiming?: boolean;
+  onThrow?: (at: { x: number; z: number }) => void;
+  /** Ritmo do jogo: 0 parado, 1 normal, 2 e 4 acelerado. Gente e zumbis andam junto. */
+  pace?: number;
   quality?: GraphicsQuality;
   /** Tela inicial: câmera baixa no portão, ao entardecer. */
   cinematic?: boolean;
@@ -1658,8 +1744,18 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
   onSelectRef.current = onSelectPlot;
   const onSelectSurvivorRef = useRef(onSelectSurvivor);
   onSelectSurvivorRef.current = onSelectSurvivor;
+  const onSelectNewcomerRef = useRef(onSelectNewcomer);
+  onSelectNewcomerRef.current = onSelectNewcomer;
   const onShootRef = useRef(onShoot);
   onShootRef.current = onShoot;
+  const onHeroRef = useRef(onHero);
+  onHeroRef.current = onHero;
+  const onThrowRef = useRef(onThrow);
+  onThrowRef.current = onThrow;
+  const aimingRef = useRef(aiming);
+  aimingRef.current = aiming;
+  const paceRef = useRef(pace);
+  paceRef.current = pace;
   const qualityRef = useRef(quality);
   qualityRef.current = quality;
   const cinematicRef = useRef(cinematic);
@@ -1845,7 +1941,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     const innerTrees = new THREE.Group();
     scene.add(innerTrees);
     let innerTreesSig = "";
-    const innerLeaf = mats.foliage.clone();
+    const innerLeaf = withNearFade(mats.foliage.clone());
     innerLeaf.color.set("#86a04c");
     innerLeaf.userData.shared = true;
 
@@ -1875,6 +1971,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     scene.add(pPoints);
     const spawnParticles = (x: number, y: number, z: number, n: number, color: string, speed: number, size: number, gravity = -3, alpha = 0.9) => {
       const c = new THREE.Color(color);
+      if (c.r < 0.9 || c.b > 0.6) c.multiplyScalar(1 - frameNight * 0.6); // poeira não brilha no escuro; fogo, sim
       // partículas são o primeiro corte do redutor de qualidade
       const factor = effLevel === 0 ? 1 : effLevel === 1 ? 0.55 : 0.3;
       const wanted = n * factor;
@@ -2094,11 +2191,45 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       tx: 0, tz: 0,
       dAz: 0.55, dPol: 0.93, dDist: portrait ? 62 : 46, dTx: 0, dTz: 0,
       interacted: false,
+      auto: false, // a câmera da noite segue a horda até a pessoa mexer nela
+    };
+    let nightDist: number | null = null; // zoom que a pessoa escolheu nesta noite
+    let dayView: { az: number; pol: number; dist: number; tx: number; tz: number } | null = null;
+    /** De fora da muralha, de frente para quem vem daquele lado. */
+    const watchWall = (angle: number) => {
+      // no saque a luta é na estrada, na frente do portão: mais longe e mais para fora
+      const raid = stateRef.current?.wave?.kind === "saque", out = wallR * 0.92 + (raid ? 5.5 : 0);
+      cam.dAz += turnTo(cam.dAz, Math.PI / 2 - angle + (raid ? 0.48 : 0.3));
+      cam.dPol = raid ? 0.92 : 0.98;
+      cam.dTx = Math.cos(angle) * out;
+      cam.dTz = Math.sin(angle) * out;
+      cam.dDist = nightDist ?? (window.innerHeight > window.innerWidth ? 46 : 33) + (raid ? 5 : 0);
+      cam.interacted = true;
+      cam.auto = true;
+    };
+    const zoomBy = (f: number) => {
+      cam.dDist = clamp(cam.dDist * f, 18, 84);
+      cam.interacted = true;
+      if (camNight) nightDist = cam.dDist;
     };
     controlsRef.current = {
-      rotate: (d) => { cam.dAz += d; cam.interacted = true; },
-      zoom: (f) => { cam.dDist = clamp(cam.dDist * f, 18, 84); cam.interacted = true; },
+      rotate: (d) => { cam.dAz += d; cam.interacted = true; cam.auto = false; },
+      zoom: zoomBy,
+      shootNearest: () => shootNearest(),
+      defend: (id) => {
+        const a = agents.get(id);
+        if (!a) return;
+        defending = id;
+        cam.dTx = a.x; cam.dTz = a.z;
+        cam.dDist = Math.min(cam.dDist, 27);
+        cam.dPol = Math.min(cam.dPol, 0.86);
+        cam.interacted = true;
+        cam.auto = false;
+      },
+      densest: () => densest(),
       reset: () => {
+        const s = stateRef.current;
+        if (s?.phase === "noite" && s.wave) { watchWall(levaAngle(s.wave, s.day, s.phaseT)); return; }
         cam.dAz = 0.55; cam.dPol = 0.93; cam.dTx = 0; cam.dTz = 0;
         cam.dDist = window.innerHeight > window.innerWidth ? 62 : 46;
         cam.interacted = true;
@@ -2109,12 +2240,14 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         cam.dTx = p.x * 0.55;
         cam.dTz = p.z * 0.55;
         cam.dDist = Math.min(cam.dDist, 42);
+        cam.auto = false;
       },
       focusPoint: (x, z) => {
         cam.dTx = x * 0.72;
         cam.dTz = z * 0.72;
         cam.dDist = Math.min(cam.dDist, 29);
         cam.interacted = true;
+        cam.auto = false;
       },
     };
 
@@ -2190,33 +2323,99 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       }
       cam.interacted = true;
     };
+    const hover = { x: 0, y: 0, on: false }; // onde está o mouse, para a mira do fogo
     const onPointerMove = (e: PointerEvent) => {
+      hover.x = e.clientX; hover.y = e.clientY; hover.on = e.pointerType === "mouse";
       const prev = pointers.get(e.pointerId);
       if (!prev) return;
       const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       moved += Math.abs(dx) + Math.abs(dy);
+      if (moved > 9 && pointers.size === 1) cam.auto = false; // girar solta a câmera; dar zoom, não
       if (pointers.size === 1) {
         cam.dAz -= dx * 0.0052;
         cam.dPol = clamp(cam.dPol - dy * 0.0042, 0.42, 1.32);
       } else if (pointers.size === 2) {
         const pts = [...pointers.values()];
         const d = Math.hypot((pts[0]?.x ?? 0) - (pts[1]?.x ?? 0), (pts[0]?.y ?? 0) - (pts[1]?.y ?? 0));
-        if (pinchDist > 0 && d > 0) cam.dDist = clamp(cam.dDist * (pinchDist / d), 18, 84);
+        if (pinchDist > 0 && d > 0) zoomBy(pinchDist / d);
         pinchDist = d;
       }
     };
     const raycaster = new THREE.Raycaster();
-    const pickPlot = (clientX: number, clientY: number) => {
-      const s = stateRef.current;
-      if (!s) return;
+    const castAt = (clientX: number, clientY: number) => {
       const rect = canvas.getBoundingClientRect();
       const ndc = new THREE.Vector2(
         ((clientX - rect.left) / rect.width) * 2 - 1,
         1 - ((clientY - rect.top) / rect.height) * 2,
       );
       raycaster.setFromCamera(ndc, camera);
-      const { origin, direction } = raycaster.ray;
+      return raycaster.ray;
+    };
+    /** Ponto do chão sob o toque, sem passar do alcance de um arremesso. */
+    const groundAt = (clientX: number, clientY: number): { x: number; z: number } | null => {
+      const { origin, direction } = castAt(clientX, clientY);
+      if (direction.y > -0.02) return null;
+      const t = -origin.y / direction.y;
+      const x = origin.x + direction.x * t, z = origin.z + direction.z * t;
+      const k = Math.min(1, (wallR + 15) / (Math.hypot(x, z) || 1));
+      return { x: x * k, z: z * k };
+    };
+    const onScreen = new THREE.Vector3();
+    const project = (x: number, y: number, z: number) => {
+      onScreen.set(x, y, z).project(camera);
+      const rect = canvas.getBoundingClientRect();
+      return { x: rect.left + (onScreen.x * 0.5 + 0.5) * rect.width, y: rect.top + (0.5 - onScreen.y * 0.5) * rect.height };
+    };
+    /** Zumbi sob o toque, com folga para o dedo; `head` se pegou na cabeça. "raspou": passou perto. */
+    const pickZombie = (cx: number, cy: number, touch: boolean): { z: Zombie; head: boolean } | "raspou" | null => {
+      let best: { z: Zombie; head: boolean } | null = null, bestD = Infinity, close = false;
+      for (const z of foes()) {
+        if (z.dead > 0 || z.rise > 0.55) continue;
+        const foot = project(z.x, 0.1, z.z), top = project(z.x, 1.55 * z.fig.scale, z.z);
+        const ex = top.x - foot.x, ey = top.y - foot.y, len = Math.hypot(ex, ey) || 1;
+        const k = clamp(((cx - foot.x) * ex + (cy - foot.y) * ey) / (len * len), 0, 1);
+        const d = Math.hypot(cx - foot.x - ex * k, cy - foot.y - ey * k);
+        if (d < (touch ? 70 : 45)) close = true;
+        if (d > Math.max(touch ? 26 : 13, len * 0.36) || d >= bestD) continue;
+        bestD = d;
+        best = { z, head: Math.hypot(cx - top.x, cy - top.y) < Math.max(touch ? 12 : 6, len * 0.17) };
+      }
+      return best ?? (close ? "raspou" : null);
+    };
+    /** Todo mundo em quem dá para atirar. */
+    const foes = (): Zombie[] => [...(runner ? [runner.z] : []), ...zombies, ...(boss ? [boss] : [])];
+    const tap = (x: number, y: number, touch: boolean) => {
+      const s = stateRef.current;
+      if (aimingRef.current) {
+        const at = groundAt(x, y);
+        if (at) onThrowRef.current?.(at);
+        return;
+      }
+      if (s?.phase === "noite" && s.wave) {
+        const hit = pickZombie(x, y, touch);
+        if (hit === "raspou") return; // errou por pouco: não é hora de abrir a ficha de ninguém
+        if (hit) {
+          const { burst: shots, cadence } = GUNS[s.gun];
+          shootAt(hit.z, hit.head);
+          burst = shots > 1 ? { z: hit.z, left: shots - 1, next: cadence } : null;
+          return;
+        }
+      }
+      pickPlot(x, y);
+    };
+    const pickPlot = (clientX: number, clientY: number) => {
+      const s = stateRef.current;
+      if (!s) return;
+      const { origin, direction } = castAt(clientX, clientY);
+      // quem espera no portão
+      for (const n of s.gate) {
+        const v = visitors.get(n.sv.id);
+        if (v && raycaster.ray.intersectSphere(new THREE.Sphere(new THREE.Vector3(v.x, 1.3, v.z), 1.35), new THREE.Vector3())) {
+          onSelectNewcomerRef.current?.(n.sv.id);
+          return;
+        }
+      }
       // tocar numa miniatura abre a ficha do morador
       if (onSelectSurvivorRef.current) {
         let bestSv: { id: number; x: number; z: number } | null = null;
@@ -2264,12 +2463,11 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       const wasTap = pointers.size === 1 && moved < 9 && performance.now() - downAt < 450
         && Math.hypot(e.clientX - downX, e.clientY - downY) < 9;
       pointers.delete(e.pointerId);
-      if (wasTap) pickPlot(e.clientX, e.clientY);
+      if (wasTap) tap(e.clientX, e.clientY, e.pointerType !== "mouse");
     };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      cam.dDist = clamp(cam.dDist * (e.deltaY > 0 ? 1.09 : 0.92), 18, 84);
-      cam.interacted = true;
+      zoomBy(e.deltaY > 0 ? 1.09 : 0.92);
     };
     const onContextLost = (e: Event) => {
       e.preventDefault();
@@ -2285,6 +2483,51 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     // estado vivo da cena
     let zombies: Zombie[] = [];
     let boss: Zombie | null = null;
+    let spawnBudget = 0;
+    let gapWas: number | null = null; // brecha no quadro anterior
+    let navGap: number | null = null; // brecha já recortada no mapa de navegação
+    let walkTop = 2; // altura do passadiço
+    let shake = 0;
+    let defending: number | null = null; // morador que o jogador escolheu proteger
+    let lastAim = { angle: 0, at: -99 };
+    let camNight = false, camLeva = 0;
+    let light = 0; // força do sinalizador
+    const corpses: { fig: Figure; t: number }[] = [];
+    const fxTools = { scene, glow: tex.glow, puff: spawnParticles };
+    const leader = createLeader(fxTools);
+    const fires = createFires(fxTools);
+    const flare = createFlare(fxTools);
+    const marks = createMarks(fxTools);
+    const aim = createAim(fxTools);
+    const blasts = createBlasts(fxTools);
+    const mounts = createMounts(fxTools);
+    const badges = createBadges(scene);
+    let towerTop = 4; // altura da plataforma das torres
+    let runner: { z: Zombie; n: number; t: number; spark: THREE.Sprite } | null = null; // o arrombador
+    let burst: { z: Zombie; left: number; next: number } | null = null; // rajada em andamento
+    // posto de controle na frente do portão
+    const post = buildCheckpoint(tex.glow);
+    scene.add(post.group);
+    withSnow(post.group);
+    let armUp = 0;
+    const visitors = new Map<number, Agent>(); // quem espera do lado de fora
+    /** Por onde eles entram: a brecha, ou o portão, se a muralha rompeu ao lado dele. */
+    const gapOf = (s: GameState): number | null =>
+      s.wallHp > 0 || s.breach === null ? null : gateGap(s.breach) < 0.35 ? GATE_ANGLE : s.breach;
+    /** Um lugar firme na muralha perto deste rumo: nem no vão, nem no portão, nem dentro de uma torre. */
+    const postNear = (angle: number, gap: number | null): number => {
+      let a = angle;
+      if (inGap(a, gap, 0.3)) a = gap! + (turnTo(gap!, a) < 0 ? -0.32 : 0.32);
+      if (gateGap(a) < 0.27) a = GATE_ANGLE + (turnTo(GATE_ANGLE, a) < 0 ? -0.29 : 0.29);
+      const tower = Math.round((a - 0.39) / (Math.PI / 4)) * (Math.PI / 4) + 0.39;
+      if (Math.abs(turnTo(tower, a)) < 0.12) a = tower + (turnTo(tower, a) < 0 ? -0.13 : 0.13);
+      return a;
+    };
+    /** Onde o líder pisa em cada ponto da volta: passadiço, travessa do portão ou escombros. */
+    const footing = (a: number) =>
+      gateGap(a) < 0.2 ? { r: wallR - 0.45, top: 4.86 }
+        : inGap(a, gapWas, 0.2) ? { r: wallR * WALK_R, top: 0.3 }
+          : { r: wallR * WALK_R, top: walkTop };
     let fireTimer = 0;
     let shootSoundTimer = 0;
     let smokeTimer = 0;
@@ -2308,13 +2551,41 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     let frameNight = 0;
 
     let opening = true; // ao abrir o jogo, todo mundo já está no seu canto
+    let settledAt = 1.5; // e a fila do portão também
+    let calendar = 0; // último dia visto; à noite, dia e meio
     const syncFigures = (s: GameState) => {
       const seen = new Set<number>();
       for (const sv of s.survivors) {
         seen.add(sv.id);
+        const who = `${sv.id}:${sv.name}`;
+        const gear = sv.role === "guarda" ? s.guardGear : 0;
         let a = agents.get(sv.id);
+        const guest = a ? undefined : visitors.get(sv.id);
+        if (guest) { // acabou de ser aceito: larga a mochila, veste o uniforme e entra andando de onde estava
+          visitors.delete(sv.id);
+          scene.remove(guest.fig.group);
+          disposeFigure(guest.fig);
+          guest.fig = buildFigure(sv, { gear });
+          guest.gear = gear;
+          scene.add(guest.fig.group);
+          agents.set(sv.id, guest);
+          Object.assign(guest, { tx: 0, tz: wallR - 4, wait: 0, moving: true });
+          a = guest;
+        }
+        if (a && a.who === who && a.gear !== gear) { // a guarda trocou de arma
+          scene.remove(a.fig.group);
+          disposeFigure(a.fig);
+          a.fig = buildFigure(sv, { gear });
+          a.gear = gear;
+          scene.add(a.fig.group);
+        }
+        if (a && a.who !== who) { // cidade nova: o id é o mesmo, a pessoa não
+          scene.remove(a.fig.group);
+          disposeFigure(a.fig);
+          a = undefined;
+        }
         if (!a) {
-          const fig = buildFigure(sv);
+          const fig = buildFigure(sv, { gear });
           scene.add(fig.group);
           let x = Math.cos(GATE_ANGLE) * (wallR - 2), z = Math.sin(GATE_ANGLE) * (wallR - 2); // quem chega entra pelo portão
           if (opening) {
@@ -2329,21 +2600,98 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
             x, z,
             tx: x, tz: z, heading: Math.PI, phase: Math.random() * 9, wait: 0,
             speed: 1.7 + seeded(sv.id) * 0.7, moving: false, fig,
+            who, posted: false, lift: 0, shelter: "", gear,
           };
           agents.set(sv.id, a);
         }
       }
       opening = false;
       for (const [id, a] of [...agents]) {
-        if (!seen.has(id)) {
+        if (seen.has(id)) continue;
+        agents.delete(id);
+        const thief = zombies.find((z) => z.raider && z.prey === id && z.dead === 0);
+        if (s.wave?.turned.includes(id)) { // a mordida venceu: vira ali mesmo
+          const z = makeZombie(s, false, true);
+          Object.assign(z, { x: a.x, z: a.z, heading: a.heading, rise: 0, go: true });
+          zombies.push(z);
+          spawnParticles(a.x, 1.2, a.z, 18, "#8fe388", 2.4, 7);
           scene.remove(a.fig.group);
           disposeFigure(a.fig);
-          agents.delete(id);
+        } else if (thief && s.vilas.some((v) => v.captives.some((c) => c.id === id))) { // levaram: some na estrada com eles
+          thief.haul = a.fig;
+          thief.prey = null;
+          leave(thief);
+        } else if (s.phase === "noite" && a.fig.group.visible) corpses.push({ fig: a.fig, t: 0 });
+        else {
+          scene.remove(a.fig.group);
+          disposeFigure(a.fig);
         }
       }
     };
 
+    /** Quem espera do lado de fora: chega pela estrada, fica na fila ou passa a noite na guarita. */
+    const updateVisitors = (s: GameState, dt: number) => {
+      let place = 0;
+      const badge: { x: number; y: number; z: number }[] = [];
+      const seen = new Set<number>();
+      for (const n of s.gate) {
+        const { sv } = n;
+        seen.add(sv.id);
+        const spot = n.held ? BOOTH : queueSpot(place++);
+        let a = visitors.get(sv.id);
+        if (!a) {
+          const fig = buildFigure(sv, { traveler: true });
+          scene.add(fig.group);
+          const there = time < settledAt; // jogo carregado: já estava aqui
+          a = {
+            x: spot.x + (there ? 0 : (Math.random() - 0.5) * 3), z: there ? wallR + spot.z : wallR + 21 + place * 1.6, tx: 0, tz: 0, heading: Math.PI,
+            phase: Math.random() * 9, wait: 0, speed: 2.5, moving: false, fig, who: `${sv.id}:${sv.name}`, posted: false, lift: 0, shelter: "", gear: 0,
+          };
+          visitors.set(sv.id, a);
+        }
+        a.tx = spot.x; a.tz = wallR + spot.z;
+        walkVisitor(a, dt, sv.id);
+        if (!a.moving) {
+          a.heading += turnTo(a.heading, n.held ? -Math.PI / 2 : Math.PI + Math.sin(time * 0.4 + sv.id) * 0.5) * Math.min(1, dt * 4);
+          if (!n.held) badge.push({ x: a.x, y: 2.35, z: a.z });
+        }
+      }
+      for (const [id, a] of [...visitors]) {
+        if (seen.has(id) || agents.has(id) || s.survivors.some((x) => x.id === id)) continue;
+        a.tx = a.x < 0 ? -1.4 : 2.2; a.tz = wallR + 26; // foi embora pela estrada
+        walkVisitor(a, dt, id);
+        if (a.z > wallR + 23) {
+          visitors.delete(id);
+          scene.remove(a.fig.group);
+          disposeFigure(a.fig);
+        }
+      }
+      badges.update(cinematicRef.current ? [] : badge, time, lastH > lastW);
+    };
+    const walkVisitor = (a: Agent, dt: number, id: number) => {
+      const dx = a.tx - a.x, dz = a.tz - a.z, d = Math.hypot(dx, dz);
+      a.moving = d > (a.moving ? 0.12 : 0.5);
+      if (a.moving) {
+        const step = Math.min(d, a.speed * dt);
+        a.x += (dx / d) * step; a.z += (dz / d) * step;
+        a.heading += turnTo(a.heading, Math.atan2(dx, dz)) * Math.min(1, dt * 8);
+        a.phase += dt * 9.5;
+      } else a.phase += dt * 2;
+      a.fig.group.visible = true;
+      a.fig.group.position.x = a.x; a.fig.group.position.z = a.z;
+      a.fig.group.rotation.y = a.heading;
+      poseFigure(a.fig, a.phase, a.moving, time, 0, id);
+    };
+
+    let agentsNight = false, agentsLeva = -1;
     const updateAgents = (s: GameState, dt: number, night: boolean) => {
+      const wave = night ? s.wave : null;
+      const bell = (wave?.gear.bell ?? 0) > 0;
+      const watch = wave ? levaAngle(wave, s.day, s.phaseT) : GATE_ANGLE;
+      // anoiteceu, amanheceu ou chegou outra leva: a guarda troca de posto na hora
+      const relocate = night !== agentsNight || (wave?.leva ?? -1) !== agentsLeva;
+      agentsNight = night;
+      agentsLeva = wave?.leva ?? -1;
       const obstacles: Obstacle[] = s.buildings.map((b) => ({ ...plotPosition(b.plot), r: 2.5 }));
       obstacles.push({ x: 0, z: 0, r: 1.65 }); // poço
       for (const sv of s.survivors) {
@@ -2367,7 +2715,42 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           }
           continue;
         }
-        a.fig.group.visible = true;
+        const guard = sv.role === "guarda";
+        if (relocate && guard) { a.wait = 0; a.tx = a.x; a.tz = a.z; a.posted = false; a.moving = false; }
+        // o sino tocou: corre para a porta mais próxima e some lá dentro
+        if (bell && !guard && a.shelter === "") {
+          let door: { x: number; z: number } | null = null, best = Infinity;
+          for (const b of s.buildings) {
+            const p = plotPosition(b.plot), d = Math.hypot(p.x - a.x, p.z - a.z);
+            if (d < best) { best = d; const l = Math.hypot(p.x, p.z) || 1; door = { x: p.x - (p.x / l) * 2.55, z: p.z - (p.z / l) * 2.55 }; }
+          }
+          if (door) { a.shelter = "indo"; a.tx = door.x; a.tz = door.z; a.moving = true; a.wait = 0; }
+        } else if (!bell && a.shelter !== "") { a.shelter = ""; a.wait = 0.5 + Math.random() * 2; }
+        a.fig.group.visible = a.shelter !== "dentro";
+        const siege = wave?.sieges.find((g) => g.id === sv.id);
+        if (siege) {
+          a.tx = a.x; a.tz = a.z; a.moving = false; a.posted = false; a.wait = 1.5;
+          const hunter = zombies.find((z) => z.prey === sv.id && z.dead === 0);
+          if (siege.haul !== undefined && hunter) { // vai arrastado atrás de quem o pegou
+            const px = hunter.x - Math.sin(hunter.heading) * 0.95, pz = hunter.z - Math.cos(hunter.heading) * 0.95, k = Math.min(1, dt * 7);
+            a.x += (px - a.x) * k; a.z += (pz - a.z) * k;
+            a.heading = Math.atan2(hunter.x - a.x, hunter.z - a.z);
+            a.lift = 0;
+            a.phase += dt * 11;
+            poseHauled(a.fig, a.phase, time, sv.id);
+            a.fig.group.position.x = a.x; a.fig.group.position.z = a.z;
+            a.fig.group.rotation.y = a.heading;
+            continue;
+          }
+          // encurralado: para, encolhe e encara quem vem
+          if (hunter) a.heading += turnTo(a.heading, Math.atan2(hunter.x - a.x, hunter.z - a.z)) * Math.min(1, dt * 10);
+          a.lift = Math.max(0, a.lift - dt * 6);
+          a.fig.group.position.set(a.x, 0, a.z);
+          a.fig.group.rotation.y = a.heading;
+          poseCornered(a.fig, time, sv.id);
+          a.fig.group.position.y += a.lift;
+          continue;
+        }
         const dx = a.tx - a.x, dz = a.tz - a.z;
         const dist = Math.hypot(dx, dz);
         // parado, só volta a andar se o destino estiver longe (não fica marchando no lugar)
@@ -2375,7 +2758,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           if (!a.moving) a.wait = 0;
           a.moving = true;
           const { vx, vz } = steerAround(a.x, a.z, a.tx, a.tz, obstacles);
-          const step = Math.min(dist, a.speed * dt);
+          const step = Math.min(dist, a.speed * (a.shelter === "indo" ? 1.9 : a.posted ? 1.5 : 1) * dt);
           a.x += vx * step;
           a.z += vz * step;
           const turn = Math.atan2(vx, vz) - a.heading;
@@ -2386,15 +2769,18 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         } else {
           if (a.moving) a.wait = 2.5 + Math.random() * 5; // chegou: fica um pouco antes de sair de novo
           a.moving = false;
+          if (a.shelter === "indo") a.shelter = "dentro";
           a.phase += dt * 2;
           a.wait -= dt;
-          if (a.wait <= 0) {
+          if (a.wait <= 0 && a.shelter === "") {
             const home = sv.buildingId ? s.buildings.find((b) => b.id === sv.buildingId) : undefined;
             const roll = Math.random();
-            if (night && sv.role === "guarda") {
-              const ang = GATE_ANGLE + (Math.random() - 0.5) * 2.4;
-              a.tx = Math.cos(ang) * (wallR - 1.7);
-              a.tz = Math.sin(ang) * (wallR - 1.7);
+            if (night && guard) {
+              // a guarda sobe no passadiço, do lado de onde a horda vem
+              const ang = postNear(watch + (seeded(sv.id * 3.3) - 0.5) * 1.1, gapOf(s));
+              a.tx = Math.cos(ang) * wallR * WALK_R;
+              a.tz = Math.sin(ang) * wallR * WALK_R;
+              a.posted = true;
             } else if (home && roll < (night ? 0.85 : 0.68)) {
               const p = plotPosition(home.plot);
               const toward = Math.atan2(-p.x, -p.z);
@@ -2421,10 +2807,27 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
             a.tz = spot.z;
           }
         }
+        const up = a.posted && dist < 1.3 ? walkTop : 0;
+        a.lift += clamp(up - a.lift, -dt * 6, dt * 5);
+        if (a.posted && !a.moving) a.heading += turnTo(a.heading, Math.atan2(a.x, a.z)) * Math.min(1, dt * 5); // de olho lá fora
         a.fig.group.position.x = a.x;
         a.fig.group.position.z = a.z;
         a.fig.group.rotation.y = a.heading;
-        poseFigure(a.fig, a.phase, a.moving, time, 0, sv.id);
+        if (a.posted && !a.moving && a.gear > 1) poseLeader(a.fig, time, { phase: a.phase, moving: false, aiming: true, pitch: -0.24, kick: a.kick ?? 0 });
+        else poseFigure(a.fig, a.phase, a.moving, time, 0, sv.id);
+        a.kick = Math.max(0, (a.kick ?? 0) - dt * 6);
+        a.fig.group.position.y += a.lift;
+      }
+      for (let i = corpses.length - 1; i >= 0; i--) {
+        const c = corpses[i]!;
+        c.t += dt;
+        const dead = c.t < 7 ? Math.max(0.001, Math.min(c.t, 1.6)) : 1.6 + (c.t - 7);
+        poseFigure(c.fig, 0, false, time, dead, 0);
+        if (dead > 3.2) {
+          scene.remove(c.fig.group);
+          disposeFigure(c.fig);
+          corpses.splice(i, 1);
+        }
       }
       // ninguém anda dentro do outro: separação leve entre moradores
       const list = [...agents.values()].filter((a) => a.fig.group.visible);
@@ -2456,7 +2859,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     let lastState: GameState | null = null;
 
     const attachAgent = (z: Zombie, isBoss: boolean) => {
-      if (!crowd || z.agent || z.dead > 0) return;
+      if (!crowd || z.agent || z.dead > 0 || z.rise > 0) return;
       try {
         z.agent = crowd.addAgent(
           { x: z.x, y: 0, z: z.z },
@@ -2487,7 +2890,12 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
     const rebuildNavMesh = (s: GameState) => {
       if (!navReady) return;
       const tier = cityTier(s);
-      const sig = `${tier.plots}:${s.buildings.map((b) => `${b.plot}${b.type}`).sort().join(",")}`;
+      // o vão novo entra no mapa quando a muralha rompe e só sai de dia: fechar a
+      // brecha à noite não muda o caminho de ninguém (quem está fora mira a muralha)
+      const gap = gapOf(s);
+      if (gap !== null) navGap = gap;
+      else if (s.phase === "dia") navGap = null;
+      const sig = `${tier.plots}:${navGap?.toFixed(2)}:${s.buildings.map((b) => `${b.plot}${b.type}`).sort().join(",")}`;
       if (sig === navSig && crowd) return;
       navSig = sig;
       const meshes: THREE.Mesh[] = [];
@@ -2499,7 +2907,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       const segW = (Math.PI * 2 * R) / segs + 0.18;
       for (let i = 0; i < segs; i++) {
         const a = (i / segs) * Math.PI * 2;
-        if (gateGap(a) < 0.125) continue; // vão do portão
+        if (inGap(a, navGap, navGap === GATE_ANGLE ? 0.125 : 0.16)) continue;
         const m = new THREE.Mesh(new THREE.BoxGeometry(segW, 3.2, 0.8));
         m.position.set(Math.cos(a) * R, 1.6, Math.sin(a) * R);
         m.rotation.y = -a + Math.PI / 2;
@@ -2520,6 +2928,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       const well = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 1.4, 12));
       well.position.y = 0.7;
       meshes.push(well);
+      const booth = new THREE.Mesh(new THREE.BoxGeometry(2.3, 2.4, 2.3));
+      booth.position.set(BOOTH.x, 1.2, R + BOOTH.z);
+      meshes.push(booth);
       for (const [cx, cz, ry] of [[3.6, 31, 0.5], [-4.4, 38, -0.9], [5.8, 45, 1.9]] as const) {
         const car = new THREE.Mesh(new THREE.BoxGeometry(2.0, 1.3, 4.3));
         car.position.set(cx, 0.65, cz);
@@ -2556,61 +2967,458 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       })
       .catch(() => { navReady = false; });
 
-    const makeZombie = (bossZombie = false): Zombie => {
-      const approach = stateRef.current?.wave?.angle ?? GATE_ANGLE;
-      const angle = approach + (Math.random() - 0.5) * (bossZombie ? 0.6 : 2.6);
-      const r = wallR + (bossZombie ? 17 : 5 + Math.random() * 6);
+    const VISIBLE = 38; // zumbis desenhados ao mesmo tempo; o resto espera a vez
+    /** Corre para a estrada e some. */
+    const leave = (z: Zombie) => {
+      if (z.leaving) return;
+      z.leaving = true;
+      z.go = true;
+      z.speed = z.haul ? 2.5 : 3.3 + Math.random() * 0.9;
+      if (z.agent) z.agent.maxSpeed = z.speed;
+    };
+    const fresh = () => ({
+      phase: Math.random() * 9, dead: 0, agent: null, targetKey: "", hitTimer: Math.random() * 0.8, rise: 0, hurt: 0, hitAt: -99, flinch: 0,
+      go: false, prey: null, roam: { plot: 0, side: 0, left: 0 },
+      raider: null, post: 0, leaving: false, haul: null, aimAt: new THREE.Vector3(), kick: 0, truck: null,
+    });
+    /** Gente de outra vila, chegando correndo pela estrada. */
+    const makeRaider = (vila: VilaId): Zombie => {
+      const fig = buildFigure(null, { raider: vila, seed: zombieSeed++ * 131 });
+      scene.add(fig.group);
+      let angle = 0, post = 0;
+      for (let tries = 0; tries < 12; tries++) { // fora da pista (é do caminhão) e fora da guarita
+        angle = ROAD_ANGLE + (Math.random() - 0.5) * 1.25;
+        post = wallR + 3.4 + Math.random() * 4.6;
+        const x = Math.cos(angle) * post, z = Math.sin(angle) * post - wallR;
+        if (Math.abs(x) > 1.9 && !(Math.abs(x - BOOTH.x) < 2 && Math.abs(z - BOOTH.z) < 2)) break;
+      }
+      return {
+        ...fresh(), fig, angle, x: (Math.random() - 0.5) * 5, z: wallR + 15 + Math.random() * 5, heading: Math.PI,
+        speed: 2.7 + Math.random() * 0.7, raider: vila, post,
+        aimAt: new THREE.Vector3(Math.cos(angle) * wallR, 2, Math.sin(angle) * wallR),
+      };
+    };
+    const makeTruck = (vila: VilaId): Zombie => {
+      const truck = buildTruck(vila, tex.glow);
+      scene.add(truck.fig.group);
+      return { ...fresh(), fig: truck.fig, truck, raider: vila, angle: ROAD_ANGLE, x: 0.4, z: wallR + 27, heading: Math.PI, speed: 0 };
+    };
+    const makeZombie = (s: GameState, bossZombie = false, dead = false): Zombie => {
+      const wave = s.wave;
+      if (wave?.kind === "saque" && wave.from && !dead) return bossZombie ? makeTruck(wave.from) : makeRaider(wave.from);
+      const center = !wave ? GATE_ANGLE : bossZombie ? wave.angle : levaAngle(wave, s.day, s.phaseT);
+      const spread = bossZombie ? 0.3 : clamp(0.5 + (wave?.total ?? 0) * 0.008, 0.6, 1.25);
+      const angle = center + (Math.random() - 0.5) * spread;
+      const r = wallR + (bossZombie ? 17 : 8.5 + Math.random() * 5);
       const fig = buildFigure(null, { zombie: true, boss: bossZombie, seed: zombieSeed++ * 131 });
       scene.add(fig.group);
-      const z: Zombie = {
-        x: Math.cos(angle) * r, z: Math.sin(angle) * r, angle,
+      return {
+        ...fresh(), fig, angle, x: Math.cos(angle) * r, z: Math.sin(angle) * r,
         heading: Math.atan2(-Math.cos(angle), -Math.sin(angle)),
-        phase: Math.random() * 9,
-        speed: (1.3 + Math.random() * 0.55) * (bossZombie ? 0.52 : 1),
-        dead: 0, fig, agent: null, targetKey: "", hitTimer: Math.random() * 0.8,
+        speed: (1.3 + Math.random() * 0.55) * (bossZombie ? 0.52 : 1), rise: bossZombie ? 0 : 1,
       };
-      attachAgent(z, bossZombie);
-      return z;
     };
 
-    const updateZombies = (s: GameState, dt: number) => {
-      const wave = s.phase === "noite" ? s.wave : null;
-      const desired = wave ? Math.min(wave.alive, 38) : 0;
-      const alive = zombies.filter((z) => z.dead === 0);
-      if (alive.length < desired) {
-        const toSpawn = Math.min(desired - alive.length, 3);
-        for (let i = 0; i < toSpawn; i++) zombies.push(makeZombie());
-      } else if (alive.length > desired) {
-        let excess = alive.length - desired;
-        for (const z of zombies) {
-          if (excess <= 0) break;
-          if (z.dead === 0) {
-            z.dead = 0.001;
-            excess--;
-            detachAgent(z);
-            spawnParticles(z.x, 1.2, z.z, 8, "#8fe388", 1.8, 5.5);
-            spawnDebris(z.x, 1.0, z.z, 5, "#6d8a52", 1.7);
-          }
+    /** O calendário voltou (queda, segunda chance, Nova Era): some na hora quem era da cidade anterior. */
+    const clearCast = (s: GameState) => {
+      const drop = (fig: Figure) => {
+        scene.remove(fig.group);
+        disposeFigure(fig);
+      };
+      if (runner) {
+        runner.spark.material.dispose();
+        zombies.push(runner.z);
+      }
+      if (boss?.truck) {
+        scene.remove(boss.truck.fig.group);
+        disposeTruck(boss.truck);
+      } else if (boss) zombies.push(boss);
+      runner = boss = null;
+      for (const z of zombies) {
+        detachAgent(z);
+        drop(z.fig);
+        if (z.haul) drop(z.haul);
+      }
+      zombies = [];
+      for (const c of corpses.splice(0)) drop(c.fig);
+      for (const [id, a] of [...visitors]) {
+        if (s.gate.some((n) => n.sv.id === id)) continue;
+        visitors.delete(id);
+        drop(a.fig);
+      }
+      defending = gapWas = null;
+      opening = s.day > 1; // no primeiro dia a gente nova chega pelo portão
+      settledAt = time + 0.5;
+    };
+
+    const UP = new THREE.Vector3(0, 1, 0);
+    const addTracer = (from: THREE.Vector3, to: THREE.Vector3, width = 1, color?: string) => {
+      const mesh = new THREE.Mesh(tracerGeo, tracerMat.clone());
+      if (color) mesh.material.color.set(color);
+      mesh.position.copy(from).add(to).multiplyScalar(0.5);
+      mesh.scale.set(width, from.distanceTo(to), width);
+      mesh.quaternion.setFromUnitVectors(UP, to.clone().sub(from).normalize());
+      scene.add(mesh);
+      tracers.push({ mesh, life: 0.12 });
+    };
+    const bloodOf = (z: Zombie) => (z.raider ? "#c9a37a" : "#8fe388"); // gente solta poeira do colete; zumbi, aquilo
+    const chunkOf = (z: Zombie) => (z.raider ? "#5d5346" : "#6d8a52");
+    const armedGuards = (s: GameState) =>
+      s.survivors.flatMap((sv) => { const a = agents.get(sv.id); return a && a.gear > 1 && a.posted && !a.moving && a.lift > walkTop - 0.3 ? [a] : []; });
+    /** Uma torre, o quartel ou um guarda armado atira neste inimigo. */
+    const towerShot = (s: GameState, z: Zombie) => {
+      const towers = s.buildings.filter((b) => b.type === "torre" || b.type === "quartel"), guards = armedGuards(s);
+      const pick = Math.floor(Math.random() * (towers.length + guards.length));
+      const tower = towers[pick], guard = guards[pick - towers.length];
+      if (!tower && !guard) return;
+      const to = new THREE.Vector3(z.x, 1.25, z.z);
+      let from: THREE.Vector3;
+      if (guard) {
+        guard.heading = Math.atan2(z.x - guard.x, z.z - guard.z);
+        guard.kick = 1;
+        from = new THREE.Vector3(guard.x + Math.sin(guard.heading) * 1.4, guard.lift + 1.5, guard.z + Math.cos(guard.heading) * 1.4);
+      } else {
+        const p = plotPosition(tower!.plot);
+        from = new THREE.Vector3(p.x, tower!.type === "torre" ? 6.6 : 3.5, p.z);
+      }
+      addTracer(from, to, 1, guard?.gear === 2 ? "#d9c7a0" : undefined);
+      spawnParticles(from.x, from.y, from.z, 2, "#f5b942", 0.7, 4.5, 0);
+      spawnParticles(z.x, 1.25, z.z, 4, bloodOf(z), 1.6, 4.5);
+      spawnDebris(z.x, 1.25, z.z, 2, chunkOf(z), 1.4);
+      if (shootSoundTimer <= 0) {
+        shootSoundTimer = 0.34;
+        onShootRef.current?.();
+      }
+    };
+    const dropZombie = (z: Zombie, hard = false) => {
+      z.dead = 0.001;
+      z.prey = null;
+      detachAgent(z);
+      spawnParticles(z.x, 1.2, z.z, hard ? 15 : 8, bloodOf(z), hard ? 2.6 : 1.8, 5.5);
+      spawnDebris(z.x, 1.0, z.z, hard ? 9 : 5, chunkOf(z), hard ? 2.4 : 1.7);
+    };
+
+    // ---------- o líder atira ----------
+    const targetOfShot = (z: Zombie) => ({ boss: z === boss, runner: z === runner?.z, hurt: z.hurt, inside: z.go, siege: z.prey ?? undefined });
+    /** O tiro pegou: recuo, estilhaço e, se for o caso, a queda. */
+    const land = (z: Zombie, power: number, killed: boolean, head = false) => {
+      z.hitAt = time;
+      z.flinch = z === boss ? 0.12 : 0.3;
+      if (z.truck) {
+        spawnParticles(z.x + (Math.random() - 0.5) * 1.4, 1.5, z.z - 1, 7, "#ffd98a", 2.6, 3.4, -4);
+        return;
+      }
+      spawnParticles(z.x, (head ? 1.52 : 1.05) * z.fig.scale, z.z, head ? 12 : 7, bloodOf(z), head ? 2.6 : 1.9, 5);
+      if (z === boss) return;
+      z.hurt += power;
+      if (killed && z !== runner?.z) dropZombie(z, true);
+    };
+    /** Chumbo ou estilhaço em volta de um ponto. */
+    const splash = (s: GameState, gun: GunId, x: number, z: number, radius: number, share: number, skip?: Zombie) => {
+      for (const o of foes()) {
+        if (o === skip || o.dead > 0 || o.rise > 0.5 || o.leaving) continue;
+        const d = Math.hypot(o.x - x, o.z - z) - (o.truck ? 1.2 : 0);
+        if (d > radius) continue;
+        const hit = heroSplash(s, targetOfShot(o), gun, share * (1 - 0.45 * Math.max(0, d / radius)));
+        land(o, hit.power, hit.killed);
+        if (hit.killed) onHeroRef.current?.("kill", gun);
+      }
+    };
+    const shootAt = (z: Zombie, head: boolean, miss = false) => {
+      const s = stateRef.current;
+      if (!s || z.dead > 0 || z.leaving || paceRef.current === 0) return;
+      const gun = s.gun, def = GUNS[gun], bomb = gun === "granadas";
+      const shot = heroShot(s, { ...targetOfShot(z), head, miss: miss || bomb });
+      if (!shot.fired) {
+        burst = null;
+        onHeroRef.current?.("empty", gun);
+        return;
+      }
+      const at = new THREE.Vector3(z.x, (head ? 1.52 : 1.05) * z.fig.scale, z.z);
+      lastAim = { angle: Math.atan2(z.z, z.x), at: time };
+      if (miss) at.set(z.x + (Math.random() - 0.5) * 2.4, 0.1, z.z + (Math.random() - 0.5) * 2.4);
+      const muzzle = leader.fire(at).clone();
+      if (bomb) { // o estrago acontece quando ela cai
+        at.y = 0.2;
+        onHeroRef.current?.("shot", gun);
+        blasts.lob(muzzle, at, 0.42 + muzzle.distanceTo(at) * 0.018, 2.2 + muzzle.distanceTo(at) * 0.09, () => {
+          blasts.boom(at.x, 0.2, at.z, 1.05);
+          if (!reducedMotion) shake = Math.max(shake, 0.4);
+          onHeroRef.current?.("blast", gun);
+          const st = stateRef.current;
+          if (st) splash(st, gun, at.x, at.z, def.splash?.radius ?? 2.9, 1);
+        });
+        return;
+      }
+      const width = gun === "metralhadora" ? 1.3 : 2.1;
+      if (gun === "escopeta") {
+        for (let i = 0; i < 5; i++) addTracer(muzzle, at.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.9, (Math.random() - 0.5) * 0.9, (Math.random() - 0.5) * 1.9)), 0.9);
+      } else addTracer(muzzle, at, width, gun === "besta" ? "#d9c7a0" : undefined);
+      if (miss) { // levanta terra ao lado dele
+        spawnParticles(at.x, 0.2, at.z, 6, "#8a7452", 1.6, 7);
+        onHeroRef.current?.("shot", gun);
+        return;
+      }
+      if (!reducedMotion) shake = Math.max(shake, gun === "escopeta" ? 0.24 : gun === "metralhadora" ? 0.07 : 0.16);
+      land(z, shot.power, shot.killed, head);
+      if (def.splash) splash(s, gun, z.x, z.z, def.splash.radius, def.splash.share, z);
+      if (def.pierce) { // a flecha segue e pega o próximo na mesma linha
+        const dir = Math.atan2(z.x - muzzle.x, z.z - muzzle.z);
+        const next = foes().filter((o) => o !== z && o.dead === 0 && o.rise < 0.5 && !o.leaving).map((o) => {
+          const dx = o.x - z.x, dz = o.z - z.z;
+          return { o, along: dx * Math.sin(dir) + dz * Math.cos(dir), side: Math.abs(dx * Math.cos(dir) - dz * Math.sin(dir)) };
+        }).filter((c) => c.along > 0 && c.along < 6 && c.side < 0.95).sort((a, b) => a.along - b.along)[0];
+        if (next) {
+          addTracer(at, new THREE.Vector3(next.o.x, 1.05, next.o.z), width, "#d9c7a0");
+          const hit = heroSplash(s, targetOfShot(next.o), gun, def.pierce);
+          land(next.o, hit.power, hit.killed);
         }
       }
-      const breached = s.wallHp <= 0;
-      const targetOf = (z: Zombie, isBoss: boolean) => {
-        if (!breached) {
-          const r = wallR + (isBoss ? 2.6 : 1.15);
-          return { x: Math.cos(z.angle) * r, z: Math.sin(z.angle) * r, key: `wall:${z.angle.toFixed(2)}` };
+      onHeroRef.current?.(shot.killed ? "kill" : head ? "head" : "shot", gun);
+    };
+    /** Em quem o gatilho atira: primeiro o arrombador, depois quem cerca o morador escolhido, depois o mais perto. */
+    const nearestFoe = (): Zombie | null => {
+      const from = leader.group.position;
+      let best: Zombie | null = null, bestD = Infinity;
+      for (const z of foes()) {
+        if (z.dead > 0 || z.rise > 0.4 || z.leaving) continue;
+        const d = Math.hypot(z.x - from.x, z.z - from.z) - (z === runner?.z ? 500 : 0) - (defending !== null && z.prey === defending ? 1000 : 0) + (z === boss ? 6 : 0);
+        if (d < bestD) { bestD = d; best = z; }
+      }
+      return best;
+    };
+    const shootNearest = () => {
+      const s = stateRef.current, best = nearestFoe();
+      if (best && s) shootAt(best, false, Math.random() > autoAim(s));
+      else onHeroRef.current?.("empty", s?.gun ?? "carabina");
+    };
+    /** Continua a rajada: se o alvo cair, passa para quem estiver ao lado. */
+    const keepBurst = (dt: number) => {
+      if (!burst) return;
+      burst.next -= dt;
+      while (burst && burst.next <= 0) {
+        if (burst.left-- <= 0) { burst = null; return; }
+        burst.next += GUNS[stateRef.current?.gun ?? "carabina"].cadence;
+        if (burst.z.dead > 0) {
+          const { x, z } = burst.z;
+          const near = foes().filter((o) => o.dead === 0 && o.rise < 0.4 && !o.leaving && Math.hypot(o.x - x, o.z - z) < 4)
+            .sort((a, b) => Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z))[0];
+          if (!near) { burst = null; return; }
+          burst.z = near;
         }
-        const r = isBoss ? 6 : 3 + seeded(z.angle * 10) * 8;
-        return { x: Math.cos(z.angle) * r, z: Math.sin(z.angle) * r, key: `city:${z.angle.toFixed(2)}` };
+        shootAt(burst.z, false, Math.random() > 0.82);
+      }
+    };
+    const densest = (): { x: number; z: number } => {
+      const alive = zombies.filter((z) => z.dead === 0 && !z.leaving);
+      let best = { x: 0, z: 0 }, bestN = 0;
+      for (const c of alive) {
+        let n = 0, x = 0, zz = 0;
+        for (const o of alive) if (Math.hypot(o.x - c.x, o.z - c.z) < FIRE_RADIUS) { n++; x += o.x; zz += o.z; }
+        if (n > bestN) { bestN = n; best = { x: x / n, z: zz / n }; }
+      }
+      if (bestN) return best;
+      const s = stateRef.current;
+      const a = s?.wave ? levaAngle(s.wave, s.day, s.phaseT) : GATE_ANGLE;
+      return { x: Math.cos(a) * (wallR + 2.5), z: Math.sin(a) * (wallR + 2.5) };
+    };
+
+    /** A muralha rompe: poeira, blocos voando e a câmera treme. */
+    const collapse = (a: number) => {
+      if (!reducedMotion) shake = 1;
+      for (let i = -4; i <= 4; i++) {
+        const b = a + i * 0.045, x = Math.cos(b) * wallR, z = Math.sin(b) * wallR;
+        spawnParticles(x, 1.3, z, 9, "#a39a8a", 2.4, 17, -0.5, 0.6);
+        spawnDebris(x, 1.9, z, 7, "#8d8578", 4);
+      }
+    };
+
+    /** Investe contra o portão, dá ré e bate de novo. */
+    const stepTruck = (b: Zombie, dt: number, ram: boolean) => {
+      const { truck } = b;
+      if (!truck) return;
+      b.phase += dt;
+      const near = wallR + 4.2, far = wallR + 10.5, z0 = b.z;
+      if (b.phase < 15.4) b.z = lerp(wallR + 27, far, Math.min(1, b.phase / 6)); // roda até o começo da rua e acelera parado
+      else {
+        const k = ((b.phase - 15.4) % 3.3) / 3.3;
+        b.z = k < 0.2 ? lerp(far, near, Math.pow(k / 0.2, 1.7)) : k < 0.42 ? near : lerp(near, far, (k - 0.42) / 0.58);
+        const lap = Math.floor((b.phase - 15.4) / 3.3);
+        if (k >= 0.2 && b.hitTimer !== lap && ram) {
+          b.hitTimer = lap;
+          if (!reducedMotion) shake = Math.max(shake, 0.55);
+          spawnParticles(0, 1.4, wallR + 0.9, 16, "#a39a8a", 3, 12, -1, 0.6);
+          spawnDebris(0, 1.6, wallR + 0.6, 12, "#6b4a2c", 3.4);
+          onHeroRef.current?.("blast", "carabina");
+        }
+      }
+      const speed = clamp((z0 - b.z) / Math.max(dt, 0.001), -14, 24);
+      truck.fig.group.position.set(b.x, 0, b.z);
+      truck.fig.group.rotation.y = Math.PI;
+      b.kick = Math.max(0, b.kick - dt * 6);
+      rollTruck(truck, dt, time, speed, b.kick > 0.4);
+      if (Math.random() < dt * 12) spawnParticles(b.x + (Math.random() < 0.5 ? -1.1 : 1.1), 3.1, b.z + 0.1, 1, "#2f2c2a", 0.4, 11, 1.3, 0.55);
+      if (Math.abs(speed) > 3 && Math.random() < dt * 22) spawnParticles(b.x, 0.3, b.z + 2.4, 1, "#8a7452", 1.4, 12, -0.6, 0.45);
+      if (Math.random() < dt * 1.5) {
+        b.kick = 1;
+        const a = ROAD_ANGLE + (Math.random() - 0.5) * 0.7;
+        addTracer(new THREE.Vector3(b.x, 3, b.z), new THREE.Vector3(Math.cos(a) * wallR, 1.5 + Math.random() * 1.8, Math.sin(a) * wallR), 1, "#ffb27a");
+      }
+    };
+    /** Ninhos, canhões e holofotes: cada um no seu ritmo. */
+    const fireMounts = (dt: number, targets: Zombie[]) => {
+      for (const p of mounts.posts) {
+        if (!p.group.visible) continue;
+        const { x, z } = p.group.position;
+        p.timer -= dt;
+        if (p.id === "holofote") {
+          let best: Zombie | undefined, bestD = Infinity;
+          for (const o of targets) { const d = Math.hypot(o.x - x, o.z - z); if (d < bestD) { bestD = d; best = o; } }
+          const s = stateRef.current;
+          const a = s?.wave ? levaAngle(s.wave, s.day, s.phaseT) + Math.sin(time * 0.5 + p.slot) * 0.25 : towerAngle(SLOT_TOWER[p.slot] ?? 0) + Math.sin(time * 0.35 + p.slot) * 0.5;
+          mounts.follow(p, best ? new THREE.Vector3(best.x, 0.4, best.z) : new THREE.Vector3(Math.cos(a) * (wallR + 8), 0, Math.sin(a) * (wallR + 8)));
+          continue;
+        }
+        if (p.id === "cerca") {
+          if (p.timer > 0) continue;
+          p.timer = 0.16 + Math.random() * 0.3;
+          const close = targets.filter((o) => !o.go && Math.hypot(o.x, o.z) < wallR + 2.3);
+          const o = close[Math.floor(Math.random() * close.length)];
+          if (o) {
+            const k = wallR / Math.hypot(o.x, o.z);
+            addTracer(new THREE.Vector3(o.x * k, 1.1, o.z * k), new THREE.Vector3(o.x, 1.2, o.z), 0.9, "#8cc6ff");
+            spawnParticles(o.x, 1.2, o.z, 4, "#a9d6ff", 1.8, 3.5);
+            o.flinch = Math.max(o.flinch, 0.14);
+          }
+          continue;
+        }
+        if (p.timer > 0 || !(targets.length || (boss && boss.dead === 0))) continue;
+        const big = p.id === "canhao" && boss && boss.dead === 0 ? boss : null;
+        const z0 = big ?? targets[Math.floor(Math.random() * targets.length)];
+        if (!z0) continue;
+        const at = new THREE.Vector3(z0.x, p.id === "canhao" ? 0.5 : 1.15, z0.z);
+        const from = mounts.fire(p, at).clone();
+        if (p.id === "ninho") {
+          p.timer = Math.random() < 0.28 ? 0.7 + Math.random() * 0.9 : 0.11;
+          addTracer(from, at.add(new THREE.Vector3((Math.random() - 0.5) * 0.8, (Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.8)), 1);
+          spawnParticles(z0.x, 1.15, z0.z, 2, bloodOf(z0), 1.4, 4);
+          if (shootSoundTimer <= 0) { shootSoundTimer = 0.16; onShootRef.current?.(); }
+        } else {
+          p.timer = 3.6 + Math.random() * 1.8;
+          onHeroRef.current?.("blast", "granadas");
+          blasts.lob(from, at, 0.24 + from.distanceTo(at) * 0.012, 0.7, () => {
+            blasts.boom(at.x, at.y, at.z, 0.75);
+            for (const o of zombies) if (o.dead === 0 && Math.hypot(o.x - at.x, o.z - at.z) < 2.4) o.flinch = Math.max(o.flinch, 0.4);
+          });
+        }
+      }
+    };
+
+    const updateZombies = (s: GameState, dt: number, realDt: number) => {
+      const wave = s.phase === "noite" ? s.wave : null;
+      const gap = gapOf(s);
+      // o bando desistiu, ou amanheceu: corre todo mundo para a estrada
+      if (!wave || wave.fled) for (const z of zombies) if (z.raider && z.dead === 0) leave(z);
+      const alive = zombies.filter((z) => z.dead === 0 && !z.leaving);
+      const desired = wave ? Math.min(presentNow(wave, s.phaseT), VISIBLE) : 0;
+      // saem da terra um atrás do outro, não todos no mesmo quadro
+      spawnBudget = Math.min(3, spawnBudget + dt * 13);
+      while (alive.length < desired && spawnBudget >= 1) {
+        spawnBudget--;
+        const z = makeZombie(s);
+        zombies.push(z);
+        alive.push(z);
+      }
+      if (alive.length > desired) {
+        // torres e guardas abateram alguém. Quem? Primeiro quem cercava um morador
+        // já salvo; nunca o que está na mira do jogador, se der para evitar.
+        const crowded = !!wave && alive.filter((z) => z.go).length > Math.ceil(wave.inside);
+        const rank = alive.map((z) => ({
+          z,
+          v: (z.prey === null ? 0 : wave?.sieges.some((g) => g.id === z.prey) ? -60 : 100)
+            + (z.go === crowded ? 30 : 0) - (time - z.hitAt < 1.5 ? 25 : 0) - (z.rise > 0 ? 40 : 0) + z.hurt * 5 + Math.random() * 10,
+        })).sort((a, b) => b.v - a.v);
+        const excess = alive.length - desired;
+        // ao amanhecer caem em poucos instantes, não todos no mesmo quadro
+        for (const { z } of rank.slice(0, wave ? excess : Math.min(excess, Math.ceil(alive.length / 9)))) {
+          if (wave) towerShot(s, z);
+          dropZombie(z);
+          alive.splice(alive.indexOf(z), 1);
+        }
+      }
+
+      // quem passa pela brecha: as regras dizem quantos, a cena escolhe os mais próximos
+      if (wave && gap !== null) {
+        if (gapWas === null && time > 0.5) collapse(gap);
+        const gx = Math.cos(gap) * wallR, gz = Math.sin(gap) * wallR;
+        let room = Math.min(Math.ceil(wave.inside), alive.length) - alive.filter((z) => z.go).length;
+        if (room > 0) {
+          const near = alive.filter((z) => !z.go && z.rise === 0)
+            .sort((a, b) => Math.hypot(a.x - gx, a.z - gz) - Math.hypot(b.x - gx, b.z - gz));
+          for (const z of near) if (room-- > 0) z.go = true;
+        }
+      } else if (wave && gapWas !== null) {
+        // fecharam a brecha: quem ainda não tinha passado fica do lado de fora
+        for (const z of alive) if (z.go && Math.hypot(z.x, z.z) > wallR - 0.4) { z.go = false; z.prey = null; }
+        settleInside(s, alive.filter((z) => z.go).length);
+      }
+      gapWas = gap;
+
+      // cada morador cercado tem o seu perseguidor
+      for (const z of zombies) if (z.prey !== null && !wave?.sieges.some((g) => g.id === z.prey)) z.prey = null;
+      for (const g of [...(wave?.sieges ?? [])]) {
+        const prey = agents.get(g.id);
+        if (!prey || zombies.some((z) => z.prey === g.id)) continue;
+        let best: Zombie | null = null, bestD = Infinity;
+        for (const z of alive) {
+          if (!z.go || z.prey !== null) continue;
+          const d = Math.hypot(z.x - prey.x, z.z - prey.z);
+          if (d < bestD) { bestD = d; best = z; }
+        }
+        if (best) best.prey = g.id;
+        else if (g.t > 3) dropSiege(s, g.id);
+      }
+      if (defending !== null && !wave?.sieges.some((g) => g.id === defending)) defending = null;
+
+      const targetOf = (z: Zombie, isBoss: boolean) => {
+        if (z.leaving) return { x: Math.sin(z.angle * 40) * 2.2, z: Math.min(44.5, wallR + 24), key: "fuga" };
+        if (z.prey !== null && wave?.sieges.some((g) => g.id === z.prey && g.haul !== undefined)) return { x: Math.sin(z.angle * 40) * 1.2, z: wallR + 13, key: "leva" };
+        const prey = z.prey === null ? undefined : agents.get(z.prey);
+        if (prey) return { x: prey.x, z: prey.z, key: `gente:${z.prey}:${prey.x.toFixed(0)}:${prey.z.toFixed(0)}` };
+        if (isBoss && gap !== null) {
+          return { x: Math.cos(gap) * 7, z: Math.sin(gap) * 7, key: "praça" };
+        }
+        if (z.go) { // nas ruas: esmurra um prédio, depois outro
+          const r = z.roam;
+          r.left -= dt;
+          if (r.left <= 0) {
+            r.left = 5 + Math.random() * 5;
+            r.plot = s.buildings[Math.floor(Math.random() * s.buildings.length)]?.plot ?? 0;
+            r.side = Math.random() * Math.PI * 2;
+          }
+          const p = plotPosition(r.plot);
+          return { x: p.x + Math.cos(r.side) * 2.95, z: p.z + Math.sin(r.side) * 2.95, key: `rua:${r.plot}:${r.side.toFixed(2)}` };
+        }
+        const r = z.raider ? z.post : wallR + (isBoss ? 2.6 : 1.15);
+        return { x: Math.cos(z.angle) * r, z: Math.sin(z.angle) * r, key: `wall:${z.angle.toFixed(2)}` };
       };
       // modo leve (sem navmesh): direção + separação + desvio de prédios,
-      // e pelo portão quando a muralha cai
+      // e pela brecha quando ela existe
       const steerFallback = (z: Zombie, isBoss: boolean, tx: number, tz: number) => {
         let gx = tx, gz = tz;
         const distCenter = Math.hypot(z.x, z.z);
-        if (breached && distCenter > wallR + 0.6) {
-          const gateOut = { x: 0, z: wallR + 2.4 };
-          if (Math.hypot(z.x - gateOut.x, z.z - gateOut.z) > 1.6) { gx = gateOut.x; gz = gateOut.z; }
-          else { gx = 0; gz = wallR - 2.6; }
+        const enters = z.go || (isBoss && gap !== null);
+        const door = gap ?? navGap ?? (z.leaving ? ROAD_ANGLE : null), out = z.leaving || Math.hypot(tx, tz) > wallR;
+        if (enters && out && door !== null) { // de dentro para fora, também pelo vão
+          if (distCenter < wallR + 1.6) {
+            const lined = Math.abs(turnTo(door, Math.atan2(z.z, z.x))) < 0.13, r = lined ? wallR + 3 : wallR - 2.4;
+            gx = Math.cos(door) * r; gz = Math.sin(door) * r;
+          }
+        } else if (enters && door !== null && distCenter > wallR - 1.4) {
+          const ox = Math.cos(door), oz = Math.sin(door);
+          const lined = Math.abs(turnTo(door, Math.atan2(z.z, z.x))) < 0.13;
+          const r = lined ? wallR - 2.6 : wallR + 2.2;
+          gx = ox * r; gz = oz * r;
         }
         let vx = gx - z.x, vz = gz - z.z;
         const gd = Math.hypot(vx, vz) || 1;
@@ -2626,32 +3434,39 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
             const pos = plotPosition(b.plot);
             const dx = z.x - pos.x, dz = z.z - pos.z;
             const d = Math.hypot(dx, dz);
-            if (d > 0.01 && d < 3.1) { vx += (dx / d) * (3.1 - d) * 1.3; vz += (dz / d) * (3.1 - d) * 1.3; }
+            if (d > 0.01 && d < 2.8) { vx += (dx / d) * (2.8 - d) * 1.3; vz += (dz / d) * (2.8 - d) * 1.3; }
           }
           const dw = Math.hypot(z.x, z.z);
           if (dw > 0.01 && dw < 2.2) { vx += (z.x / dw) * (2.2 - dw); vz += (z.z / dw) * (2.2 - dw); }
         }
         const vl = Math.hypot(vx, vz) || 1;
-        const arrive = clamp(gd / 1.4, 0.25, 1);
+        const arrive = clamp(gd / 1.4, 0.25, 1) * (z.flinch > 0 ? 0.2 : 1);
         z.x += (vx / vl) * z.speed * arrive * dt + Math.sin(time * 1.7 + z.phase) * dt * 0.16;
         z.z += (vz / vl) * z.speed * arrive * dt + Math.cos(time * 1.5 + z.phase) * dt * 0.16;
-        if (!breached) { // muralha de pé: ninguém atravessa
+        if (!enters) { // muralha de pé: ninguém atravessa
           const d = Math.hypot(z.x, z.z);
           const minR = wallR + (isBoss ? 2.2 : 0.95);
           if (d < minR && d > 0.01) { z.x *= minR / d; z.z *= minR / d; }
         }
         z.heading = Math.atan2(vx, vz);
-        return gd;
+        return Math.hypot(tx - z.x, tz - z.z);
       };
       const stepZombie = (z: Zombie, isBoss: boolean) => {
         if (z.dead > 0) {
           z.dead += dt;
+        } else if (z.rise > 0) {
+          z.rise = Math.max(0, z.rise - dt / 0.95);
+          z.phase += dt * 7;
+          if (Math.random() < dt * 11) spawnParticles(z.x, 0.12, z.z, 1, "#6b573c", 1.1, 8, -2.4, 0.75);
         } else {
           const target = targetOf(z, isBoss);
           let distToTarget = Math.hypot(target.x - z.x, target.z - z.z);
+          const wasHit = z.flinch > 0;
+          z.flinch = Math.max(0, z.flinch - dt);
           if (crowd) {
             if (!z.agent) attachAgent(z, isBoss);
             if (z.agent) {
+              if (wasHit) z.agent.maxSpeed = z.flinch > 0 ? 0.2 : z.speed;
               if (z.targetKey !== target.key) {
                 z.targetKey = target.key;
                 z.agent.requestMoveTarget({ x: target.x, y: 0, z: target.z });
@@ -2673,41 +3488,157 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
             distToTarget = steerFallback(z, isBoss, target.x, target.z);
             z.phase += dt * (distToTarget > 0.6 ? (isBoss ? 4.6 : 6.2) : 7.5);
           }
+          const hauling = target.key === "leva";
+          const biting = z.prey !== null && !hauling && distToTarget < 1.7;
+          if (biting) siegeContact(s, z.prey!);
+          z.kick = Math.max(0, z.kick - dt * 6);
+          if (z.raider && !z.go && !z.leaving && distToTarget < 1.4) { // no posto: mira o alto da muralha e atira
+            z.hitTimer -= dt;
+            z.heading += turnTo(z.heading, Math.atan2(z.aimAt.x - z.x, z.aimAt.z - z.z)) * Math.min(1, dt * 8);
+            if (z.hitTimer <= 0) {
+              z.hitTimer = 0.6 + Math.random() * 1.5;
+              z.kick = 1;
+              const a = Math.random() < 0.18 ? Math.atan2(leader.group.position.z, leader.group.position.x) : ROAD_ANGLE + (Math.random() - 0.5) * 0.95;
+              z.aimAt.set(Math.cos(a) * wallR, 0.7 + Math.random() * (walkTop + 0.7), Math.sin(a) * wallR);
+              const h = Math.atan2(z.aimAt.x - z.x, z.aimAt.z - z.z);
+              addTracer(new THREE.Vector3(z.x + Math.sin(h) * 1.5, 1.5, z.z + Math.cos(h) * 1.5), z.aimAt, 0.8, "#ffb27a");
+              spawnParticles(z.x + Math.sin(h) * 1.6, 1.5, z.z + Math.cos(h) * 1.6, 1, "#ffd98a", 0.5, 2.6, 0);
+              spawnParticles(z.aimAt.x, z.aimAt.y, z.aimAt.z, 3, "#a39a8a", 1.5, 6);
+              if (Math.random() < 0.3) spawnDebris(z.aimAt.x, z.aimAt.y, z.aimAt.z, 1, "#8d8578", 1.8);
+              if (shootSoundTimer <= 0) { shootSoundTimer = 0.3; onShootRef.current?.(); }
+            }
+            distToTarget = 9; // nada de bater com as mãos
+          } else if (z.raider && (z.leaving || hauling)) distToTarget = 9;
           // chegou: bate na muralha (ou no que estiver na frente)
-          if (distToTarget < (isBoss ? 1.6 : 0.85)) {
+          if (biting || distToTarget < (isBoss ? 1.6 : 0.85)) {
             z.hitTimer -= dt;
             if (z.hitTimer <= 0) {
               z.hitTimer = 0.55 + Math.random() * 0.9;
               const hx = z.x + Math.sin(z.heading) * 0.55;
               const hz = z.z + Math.cos(z.heading) * 0.55;
-              spawnParticles(hx, isBoss ? 1.7 : 0.9, hz, isBoss ? 9 : 4, breached ? "#c9a878" : "#9aa0a6", 1.9, 7);
-              spawnDebris(hx, isBoss ? 1.6 : 0.9, hz, isBoss ? 7 : 3, breached ? "#8a7a5c" : "#8d9299", 2.0);
-              if (isBoss) spawnParticles(z.x, 0.3, z.z, 5, "#7a6248", 1.6, 9);
+              const street = z.go || (isBoss && gap !== null);
+              if (biting) spawnParticles(target.x, 1.2, target.z, 5, "#c23a2c", 1.3, 5);
+              else {
+                spawnParticles(hx, isBoss ? 1.7 : 0.9, hz, isBoss ? 9 : 4, street ? "#c9a878" : "#9aa0a6", 1.9, 7);
+                spawnDebris(hx, isBoss ? 1.6 : 0.9, hz, isBoss ? 7 : 3, street ? "#8a7a5c" : "#8d9299", 2.0);
+              }
+              if (isBoss) {
+                spawnParticles(z.x, 0.3, z.z, 5, "#7a6248", 1.6, 9);
+                if (!reducedMotion) shake = Math.max(shake, 0.22);
+              }
             }
           }
         }
-        z.fig.group.position.x = z.x;
-        z.fig.group.position.z = z.z;
-        z.fig.group.rotation.y = z.heading;
-        poseFigure(z.fig, z.phase, z.dead === 0, time, z.dead, z.angle * 10);
+        const g = z.fig.group;
+        g.position.x = z.x;
+        g.position.z = z.z;
+        g.rotation.y = z.heading;
+        if (z.raider && z.dead === 0) {
+          const post = !z.go && !z.leaving && Math.hypot(z.x - Math.cos(z.angle) * z.post, z.z - Math.sin(z.angle) * z.post) < 1.4;
+          const flat = Math.hypot(z.aimAt.x - z.x, z.aimAt.z - z.z);
+          poseLeader(z.fig, time, { phase: z.phase * 1.7, moving: !post, aiming: post || z.prey !== null, pitch: post ? Math.atan2(z.aimAt.y - 1.5, flat) : 0, kick: z.kick });
+          if (z.haul) {
+            const h = z.haul.group;
+            h.visible = true;
+            poseHauled(z.haul, z.phase * 1.7, time, z.angle * 9);
+            h.position.x = z.x - Math.sin(z.heading) * 0.95;
+            h.position.z = z.z - Math.cos(z.heading) * 0.95;
+            h.rotation.y = z.heading;
+          }
+        } else poseFigure(z.fig, z.phase, z.dead === 0, time, z.dead, z.angle * 10);
+        if (z.rise > 0) g.position.y -= Math.pow(z.rise, 0.8) * 1.9 * z.fig.scale;
+        if (z.flinch > 0 && z.dead === 0) {
+          z.fig.torso.rotation.x -= z.flinch * 2.4;
+          z.fig.head.rotation.x -= z.flinch * 1.6;
+        }
       };
       // a multidão anda uma vez por quadro, antes de ler as posições
-      if (crowd) {
-        try { crowd.update(Math.min(dt, 0.05)); } catch { crowd = null; }
-      }
+      try {
+        for (let left = dt; crowd && left > 0.0005; left -= 0.05) crowd.update(Math.min(left, 0.05));
+      } catch { crowd = null; }
       for (const z of zombies) stepZombie(z, false);
       zombies = zombies.filter((z) => {
-        if (z.dead >= 2.6) {
-          detachAgent(z);
-          scene.remove(z.fig.group);
-          disposeFigure(z.fig);
-          return false;
+        if (z.dead < 2.6 && !(z.leaving && z.z > wallR + 21)) return true;
+        detachAgent(z);
+        scene.remove(z.fig.group);
+        disposeFigure(z.fig);
+        if (z.haul) {
+          scene.remove(z.haul.group);
+          disposeFigure(z.haul);
         }
-        return true;
+        return false;
       });
+
+      // o arrombador: as regras dizem quanto falta; a cena o leva até o portão
+      const run = wave?.runner ?? null;
+      if (run && wave?.from && runner?.n !== run.n) {
+        const z = makeRaider(wave.from), { group, spark } = buildDynamite(tex.glow);
+        group.position.set(0, 0.3, 0.36);
+        z.fig.torso.add(group);
+        z.x = (Math.random() - 0.5) * 3;
+        runner = { z, n: run.n, t: run.t, spark };
+      }
+      if (runner) {
+        const { z, spark } = runner;
+        if (run) {
+          runner.t += dt + (run.t - runner.t - dt) * Math.min(1, dt * 6);
+          const k = clamp(runner.t / RUN_SECS, 0, 1), x0 = z.x;
+          z.x = Math.sin(k * 11 + z.phase * 0.01) * 1.7 * (1 - k);
+          z.z = lerp(wallR + 19, wallR + 1.1, k);
+          z.heading = Math.PI + clamp((z.x - x0) * -9, -0.5, 0.5);
+          z.phase += dt * 13;
+          z.hurt = run.hurt;
+          z.flinch = Math.max(0, z.flinch - dt);
+          poseFigure(z.fig, z.phase, true, time, 0, 3);
+          z.fig.armL.rotation.set(-1.25, 0, -0.45);
+          z.fig.armR.rotation.set(-1.25, 0, 0.45);
+          z.fig.torso.rotation.x = 0.28 - z.flinch;
+          z.fig.group.position.x = z.x;
+          z.fig.group.position.z = z.z;
+          z.fig.group.rotation.y = z.heading;
+          spark.material.opacity = 0.6 + Math.sin(time * 34) * 0.4;
+          spark.scale.setScalar(0.9 + k * 1.3);
+          if (Math.random() < dt * 30) spawnParticles(z.x, 1.9, z.z, 1, "#ffb347", 1.1, 3, -1);
+        } else {
+          spark.material.dispose();
+          spark.removeFromParent();
+          if (runner.t > RUN_SECS - 0.6 && wave && !wave.fled) { // chegou
+            blasts.boom(z.x, 0.8, wallR + 0.8, 1.9);
+            spawnDebris(0, 1.8, wallR + 0.4, 26, "#8d8578", 5);
+            if (!reducedMotion) shake = 1;
+            scene.remove(z.fig.group);
+            disposeFigure(z.fig);
+          } else if (!wave || wave.fled) { zombies.push(z); leave(z); }
+          else { // caiu no caminho: a dinamite leva quem estiver por perto
+            blasts.boom(z.x, 0.6, z.z, 1.15);
+            if (!reducedMotion) shake = Math.max(shake, 0.45);
+            onHeroRef.current?.("blast", "granadas");
+            splash(s, "granadas", z.x, z.z, 3.2, 1.3, z);
+            zombies.push(z);
+            dropZombie(z, true);
+          }
+          runner = null;
+        }
+      }
+
+      // fogo: queima quem está na área, zumbi por zumbi
+      for (const f of fires.update(realDt, time, wave, leader.group.position)) {
+        for (const z of zombies) {
+          if (z.dead > 0 || z.rise > 0.3 || Math.hypot(z.x - f.x, z.z - f.z) > FIRE_RADIUS) continue;
+          if (z.leaving) continue;
+          const burn = heroBurn(s, { hurt: z.hurt, inside: z.go, siege: z.prey ?? undefined }, f.burned);
+          z.hurt += burn.power;
+          if (Math.random() < 0.25) spawnParticles(z.x, 1.1, z.z, 1, "#ff8a2e", 0.5, 6, 2.6, 0.9);
+          if (burn.killed) { dropZombie(z); onHeroRef.current?.("burn", s.gun); }
+        }
+        if (runner && Math.hypot(runner.z.x - f.x, runner.z.z - f.z) < FIRE_RADIUS) heroBurn(s, { runner: true }, f.burned);
+        if (boss && boss.dead === 0 && Math.hypot(boss.x - f.x, boss.z - f.z) < FIRE_RADIUS + 0.8) heroBurn(s, { boss: true }, f.burned);
+      }
+
       if (wave && wave.bossHp > 0) {
-        if (!boss) boss = makeZombie(true);
-        stepZombie(boss, true);
+        if (!boss) boss = makeZombie(s, true);
+        if (boss.truck) stepTruck(boss, dt, s.wallHp > 0);
+        else stepZombie(boss, true);
         // barra de vida do Colosso
         const pct = clamp(wave.bossHp / Math.max(1, wave.bossMaxHp), 0, 1);
         let bar = boss.fig.group.getObjectByName("bossBar") as THREE.Group | undefined;
@@ -2720,13 +3651,36 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
             new THREE.MeshBasicMaterial({ color: "#c04dff" }));
           fg.name = "bossBarFg";
           bar.add(bg, fg);
-          bar.position.y = 2.05;
+          bar.position.y = boss.truck ? 3.4 : 2.05;
+          if (boss.truck) { bar.scale.setScalar(2); (fg.material as THREE.MeshBasicMaterial).color.set("#ff7a2e"); }
           boss.fig.group.add(bar);
         }
         bar.rotation.y = cam.az - boss.heading;
         const fg = bar.getObjectByName("bossBarFg") as THREE.Mesh;
         fg.scale.x = Math.max(0.001, pct);
         fg.position.x = -(1 - pct) * 0.81;
+      } else if (boss?.truck) {
+        const { truck } = boss, bar = truck.fig.group.getObjectByName("bossBar");
+        if (bar) bar.visible = false;
+        if (boss.dead === 0 && wave?.bossKilled) {
+          boss.dead = 0.001;
+          blasts.boom(boss.x, 1.2, boss.z, 2.6);
+          spawnDebris(boss.x, 1.8, boss.z, 34, "#6b4a35", 5.5);
+          if (!reducedMotion) shake = 1;
+          wreckTruck(truck);
+        } else if (boss.dead === 0) { // deu ré e foi embora
+          boss.z += dt * 7;
+          truck.fig.group.position.z = boss.z;
+          rollTruck(truck, dt, time, -7, false);
+        } else {
+          boss.dead += dt;
+          if (Math.random() < dt * 16) spawnParticles(boss.x + (Math.random() - 0.5) * 1.4, 1.7, boss.z + (Math.random() - 0.5) * 2.4, 1, Math.random() < 0.5 ? "#ff8a2e" : "#3a3532", 0.5, 11, 2.4, 0.7);
+        }
+        if (boss.z > wallR + 30 || (boss.dead > 0 && s.phase === "dia" && s.phaseT > 14)) {
+          scene.remove(truck.fig.group);
+          disposeTruck(truck);
+          boss = null;
+        }
       } else if (boss) {
         if (boss.dead === 0) {
           boss.dead = 0.001;
@@ -2744,37 +3698,16 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           boss = null;
         }
       }
-      // torres atirando
+      // torres atirando sem parar enquanto houver alvo
       fireTimer -= dt;
       shootSoundTimer -= dt;
-      const towers = s.buildings.filter((b) => b.type === "torre" || b.type === "quartel");
-      const targets = zombies.filter((z) => z.dead === 0);
-      if (wave && towers.length && targets.length && fireTimer <= 0) {
-        fireTimer = clamp(0.85 / towers.length, 0.14, 0.8);
-        const tower = towers[Math.floor(Math.random() * towers.length)];
+      const targets = wave ? zombies.filter((z) => z.dead === 0 && z.rise === 0 && !z.leaving) : [];
+      fireMounts(dt, targets);
+      if (wave && fireTimer <= 0) {
+        const towers = s.buildings.filter((b) => b.type === "torre" || b.type === "quartel").length + armedGuards(s).length * 0.5;
         const target = targets[Math.floor(Math.random() * targets.length)];
-        if (tower && target) {
-          const p = plotPosition(tower.plot);
-          const from = new THREE.Vector3(p.x, tower.type === "torre" ? 6.6 : 3.5, p.z);
-          const to = new THREE.Vector3(target.x, 1.25, target.z);
-          const mesh = new THREE.Mesh(tracerGeo, tracerMat.clone());
-          const mid = from.clone().add(to).multiplyScalar(0.5);
-          mesh.position.copy(mid);
-          mesh.scale.y = from.distanceTo(to);
-          mesh.quaternion.setFromUnitVectors(
-            new THREE.Vector3(0, 1, 0),
-            to.clone().sub(from).normalize(),
-          );
-          scene.add(mesh);
-          tracers.push({ mesh, life: 0.12 });
-          spawnParticles(from.x, from.y, from.z, 2, "#f5b942", 0.7, 4.5, 0);
-          spawnParticles(target.x, 1.25, target.z, 4, "#8fe388", 1.6, 4.5);
-          spawnDebris(target.x, 1.25, target.z, 2, "#6d8a52", 1.4);
-          if (shootSoundTimer <= 0) {
-            shootSoundTimer = 0.34;
-            onShootRef.current?.();
-          }
-        }
+        fireTimer = clamp(0.85 / Math.max(1, towers), 0.14, 0.8);
+        if (target) towerShot(s, target);
       }
     };
 
@@ -2875,7 +3808,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       // muralha
       const muralhaLevels = s.buildings.filter((b) => b.type === "muralha").reduce((acc, b) => acc + b.level, 0);
       const wallPct = clamp(s.wallHp / Math.max(1, wallMax(s)), 0, 1);
-      const wSig = `${muralhaLevels}:${Math.round(wallPct * 10)}`;
+      const gap = gapOf(s);
+      const armed = new Set(mountsOn(s).map((m) => SLOT_TOWER[m.slot] ?? 0));
+      const wSig = `${muralhaLevels}:${Math.round(wallPct * 10)}:${gap?.toFixed(2)}:${[...armed].join()}`;
       if (wSig !== wallSig) {
         wallSig = wSig;
         if (wallGroup) {
@@ -2890,7 +3825,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           if (o instanceof THREE.Mesh && o.geometry === volConeGeo) wallCones.push(o);
         });
         const wallH = (2.45 + Math.min(1.8, muralhaLevels * 0.23)) * (0.45 + 0.55 * wallPct);
-        wallGroup = buildWall(mats, wallH, wallPct, wallGlows, wallCones);
+        walkTop = wallH - WALK_DROP + 0.05;
+        towerTop = wallH + 1.25;
+        wallGroup = buildWall(mats, wallH, wallPct, wallGlows, wallCones, gap, armed);
         mergeAcross(wallGroup);
         withSnow(wallGroup);
         scene.add(wallGroup);
@@ -2899,6 +3836,8 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       rebuildNavMesh(s);
     };
 
+    const flareDir = new THREE.Vector3();
+    const flareColor = new THREE.Color("#ffb08a");
     const frame = (now: number) => {
       if (disposed) return;
       raf = requestAnimationFrame(frame);
@@ -2919,8 +3858,28 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         applyQuality();
         resize();
 
+        const wave = s.phase === "noite" ? s.wave : null;
+        // ao anoitecer a câmera vira para o lado da horda e segue cada leva;
+        // de manhã volta para onde estava, se ninguém mexeu nela
+        const nightNow = !!wave && !cinematicRef.current;
+        if (nightNow !== camNight) {
+          camNight = nightNow;
+          if (wave && nightNow) {
+            camLeva = wave.leva;
+            if (!cam.auto) dayView = { az: cam.dAz, pol: cam.dPol, dist: cam.dDist, tx: cam.dTx, tz: cam.dTz };
+            watchWall(levaAngle(wave, s.day, s.phaseT));
+          } else {
+            if (cam.auto && dayView) { cam.dAz += turnTo(cam.dAz, dayView.az); cam.dPol = dayView.pol; cam.dDist = dayView.dist; cam.dTx = dayView.tx; cam.dTz = dayView.tz; }
+            cam.auto = false;
+            nightDist = null;
+          }
+        } else if (wave && nightNow && camLeva !== wave.leva) {
+          camLeva = wave.leva;
+          if (cam.auto && wave.alive > 0) watchWall(levaAngle(wave, s.day, s.phaseT));
+        }
+        canvas.style.cursor = aimingRef.current || nightNow ? "crosshair" : "";
         if (!cam.interacted && !reducedMotion) cam.dAz += dt * 0.045;
-        const k = Math.min(1, dt * 7);
+        const k = Math.min(1, dt * (cam.auto ? 2.6 : 7));
         cam.az = lerp(cam.az, cam.dAz, k);
         cam.pol = lerp(cam.pol, cam.dPol, k);
         cam.dist = lerp(cam.dist, cam.dDist, k);
@@ -2940,6 +3899,16 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
           cam.tz + vDist * Math.cos(vAz) * Math.sin(vPol),
         );
         camera.lookAt(cam.tx, vY, cam.tz);
+        // à noite a luta importa mais que a paisagem: árvore na frente some
+        const clear = nightNow ? 1 : 0.35;
+        nearFade.value.set(vDist * 0.56 * clear, vDist * 0.8 * clear);
+        if (shake > 0.004) {
+          shake *= Math.exp(-dt * 7);
+          camera.position.x += (Math.random() - 0.5) * shake * 0.9;
+          camera.position.y += (Math.random() - 0.5) * shake * 0.9;
+          camera.position.z += (Math.random() - 0.5) * shake * 0.9;
+          camera.updateMatrixWorld();
+        }
         // recorte deslocado: a cidade fica no meio do espaço livre da tela
         const ins = insetRef.current;
         const wantX = ((ins?.right ?? 0) - (ins?.left ?? 0)) / 2;
@@ -2952,6 +3921,9 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         const tier = cityTier(s);
         wallR = lerp(wallR, wallRadiusFor(tier.plots), Math.min(1, dt * 0.7));
         syncWorld(s);
+        const today = s.day + (s.phase === "noite" ? 0.5 : 0);
+        if (today < calendar) clearCast(s);
+        calendar = today;
         syncFigures(s);
         if (wallGroup) {
           const sc = wallR / 15.6;
@@ -2959,11 +3931,15 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         }
         gate.group.position.set(Math.cos(GATE_ANGLE) * wallR, 0, Math.sin(GATE_ANGLE) * wallR);
         gate.group.rotation.y = Math.atan2(Math.cos(GATE_ANGLE), Math.sin(GATE_ANGLE));
-        const hordeAt = hordeApproachAngle(s.day);
+        const hordeAt = raidTonight(s) ? ROAD_ANGLE + 0.3 : hordeApproachAngle(s.day);
         hordeSign.position.set(Math.cos(hordeAt) * (wallR + 4), 0, Math.sin(hordeAt) * (wallR + 4));
         hordeSign.rotation.y = vAz; // sempre legível, de qualquer ângulo da câmera
-        hordeSign.visible = c < 0.5;
+        hordeSign.visible = c < 0.5 && !wave; // com a horda na porta, a placa só atrapalha
         gateLight.position.set(0, 3.9, wallR + 2.6);
+        post.group.position.z = wallR;
+        // a cancela sobe para a caravana, à noite e quando ninguém espera
+        armUp = lerp(armUp, wave || caravanT < 1 || !s.gate.length ? 1.25 : 0, Math.min(1, dt * 2.2));
+        post.arm.rotation.z = -armUp;
         // caravana chegando pela estrada e entrando pelo portão
         if (s.caravan) {
           const key = `${s.caravan.merchant}:${s.day}`;
@@ -2979,7 +3955,7 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         } else {
           caravanKey = "";
         }
-        const targetOpen = s.phase === "dia" || caravanT < 1 || s.wallHp <= 0 ? 0.9 : 0.06;
+        const targetOpen = (s.phase === "dia" && !(raidTonight(s) && s.phaseT > DAY_SECS * 0.8)) || caravanT < 1 || gapOf(s) === GATE_ANGLE ? 0.9 : 0.06;
         gateOpen = lerp(gateOpen, targetOpen, Math.min(1, dt * 1.6));
         gate.doorL.rotation.y = gateOpen;
         gate.doorR.rotation.y = -gateOpen;
@@ -3020,7 +3996,18 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         hemi.groundColor.copy(new THREE.Color("#6d5f43")).lerp(new THREE.Color("#28324a"), night);
         hemi.intensity = lerp(1.05, 0.75, night) * (effLevel < 2 ? 1 : lerp(1.5, 3.4, night)) * (1 - overcast * 0.2);
         scene.environmentIntensity = lerp(0.42, 0.16, night);
+        light = flare.update(dt, time, wave, leader.group.position, wave ? levaAngle(wave, s.day, s.phaseT) : 0, wallR);
+        if (light > 0.01) { // o sinalizador vira a luz principal: sombras compridas para dentro da cidade
+          sun.position.lerp(flareDir.copy(flare.position).normalize().multiplyScalar(85), light * 0.85);
+          sun.color.lerp(flareColor, light * 0.9);
+          sun.intensity = lerp(sun.intensity, 2.9, light);
+          hemi.color.lerp(flareColor, light * 0.4);
+          hemi.intensity *= 1 + light * 0.55;
+        }
         for (const m of env.ruinMats) m.emissiveIntensity = night * 1.1;
+        post.lamp.material.opacity = night * 0.7;
+        post.bulb.emissiveIntensity = 0.2 + night * 2.2;
+        post.sign.emissiveIntensity = 0.06 + night * 0.35;
         gate.signMat.emissiveIntensity = 0.08 + night * 0.3;
         gate.signMat.color.setScalar(lerp(1, 0.4, night)); // o lampião não pode apagar as letras
         renderer.toneMappingExposure = lerp(1.12, 0.92, night) * (1 - overcast * 0.12) * (1 - snowAmount.value * (1 - night) * 0.2) // neve reflete demais
@@ -3184,8 +4171,25 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
         const caravanMarker = caravan.getObjectByName("caravanMarker");
         if (caravanMarker) caravanMarker.position.y = 2.55 + Math.sin(time * 2.6) * 0.1;
 
-        updateAgents(s, dt, s.phase === "noite");
-        updateZombies(s, dt);
+        const step = Math.min(0.2, dt * paceRef.current);
+        leader.hold(s.gun);
+        updateAgents(s, step, s.phase === "noite");
+        updateVisitors(s, step);
+        updateZombies(s, step, dt);
+        keepBurst(dt);
+        blasts.update(dt);
+        mounts.update(dt, { list: mountsOn(s), radius: wallR, top: towerTop, night, hidden: (a) => inGap(a, gapWas, 0.2) });
+        leader.update(dt, time, {
+          // vigia o lado da leva, ou corre para perto de onde o jogador está atirando
+          post: wave ? postNear(time - lastAim.at < 5 ? lastAim.angle : levaAngle(wave, s.day, s.phaseT), gapWas) : GATE_ANGLE + 0.34,
+          place: footing,
+          night: !!wave,
+        });
+        marks.update([...(wave?.sieges ?? []).flatMap((g) => {
+          const a = agents.get(g.id), sv = s.survivors.find((x) => x.id === g.id);
+          return a && sv ? [{ id: g.id, name: sv.name, hp: g.haul === undefined ? sv.hp : 100 * (1 - g.haul / HAUL_SECS), x: a.x, z: a.z, urgent: g.contact }] : [];
+        }), ...(runner ? [{ id: -1, name: "Dinamite", hp: 100 * (1 - runner.z.hurt), x: runner.z.x, z: runner.z.z, urgent: true }] : [])], time, tall);
+        aim.show(aimingRef.current && wave ? (hover.on ? groundAt(hover.x, hover.y) : densest()) : null, time);
 
         // ruído visível: anéis sonoros dos prédios barulhentos (chuva abafa)
         noiseTimer -= dt;
@@ -3354,9 +4358,13 @@ export function City3D({ stateRef, selectedPlot, onSelectPlot, onSelectSurvivor,
       controlsRef.current = null;
       if (crowd) { try { crowd.destroy(); } catch { /* já destruído */ } crowd = null; }
       if (navMeshObj) { try { navMeshObj.destroy(); } catch { /* já destruído */ } navMeshObj = null; }
-      for (const a of agents.values()) disposeFigure(a.fig);
+      for (const a of [...agents.values(), ...visitors.values()]) disposeFigure(a.fig);
+      if (runner) disposeFigure(runner.z.fig);
+      if (boss?.truck) { disposeTruck(boss.truck); boss = null; }
       for (const z of zombies) disposeFigure(z.fig);
+      for (const c of corpses) disposeFigure(c.fig);
       if (boss) disposeFigure(boss.fig);
+      for (const fx of [leader, fires, flare, marks, aim, blasts, mounts, badges]) fx.dispose();
       scene.traverse((o) => {
         if (o instanceof THREE.Mesh && o.geometry !== prismGeo) o.geometry.dispose();
       });

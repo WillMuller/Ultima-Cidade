@@ -27,6 +27,27 @@ export function withWind<T extends THREE.Material>(mat: T, strength: number): T 
   return mat;
 }
 
+/** Árvore entre a câmera e a cena some aos poucos: x = distância em que já sumiu, y = em que aparece inteira. */
+export const nearFade = { value: new THREE.Vector2(0, 0) };
+export function withNearFade<T extends THREE.Material>(mat: T): T {
+  const before = mat.onBeforeCompile,
+    key = mat.customProgramCacheKey();
+  mat.onBeforeCompile = (shader, renderer) => {
+    before.call(mat, shader, renderer);
+    shader.uniforms.uNearFade = nearFade;
+    shader.fragmentShader = shader.fragmentShader.replace("#include <common>", "#include <common>\nuniform vec2 uNearFade;").replace(
+      "#include <clipping_planes_fragment>",
+      `#include <clipping_planes_fragment>
+        if (uNearFade.y > 0.0) {
+          float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+          if (smoothstep(uNearFade.x, uNearFade.y, length(vViewPosition)) <= grain) discard;
+        }`,
+    );
+  };
+  mat.customProgramCacheKey = () => `${key}-perto`;
+  return mat;
+}
+
 /** Quanto de neve cobre o cenário agora (0 a 1). */
 export const snowAmount = { value: 0 };
 const snowed = new WeakSet<THREE.Material>();
