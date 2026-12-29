@@ -55,11 +55,11 @@ export function FotoPredio({ type, level = 1, className }: { type: BuildingType;
   );
 }
 
-export function FotoMorador({ sv, className }: { sv: Survivor; className: string }) {
+export function FotoMorador({ sv, className, perto = false }: { sv: Survivor; className: string; perto?: boolean }) {
   const url = usePhoto(
-    `${sv.id}:${sv.name}:${sv.role}`,
-    () => cachedPortrait(sv),
-    () => portraitUrl(sv),
+    `${sv.id}:${sv.name}:${sv.role}:${perto}`,
+    () => cachedPortrait(sv, perto),
+    () => portraitUrl(sv, perto),
   );
   return (
     <span
