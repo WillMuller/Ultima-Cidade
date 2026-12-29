@@ -1,5 +1,24 @@
 // Última Cidade — motor do jogo: estado, definições, simulação e ações.
 // Tudo aqui é lógica pura sobre o GameState (mutável), sem React.
+// As regras da noite (horda, saque, cerco, ordens do líder, queda) ficam em
+// night.ts; as armas em arsenal.ts, as vilas em neighbors.ts, o portão em gate.ts.
+import { allyDefense, afterRaid, finishRescue, neighborsDawn, newVilas, pactWith, raidBase, raidTonight, raidTruck, RESCUE, type Threat, type Vila, type VilaId } from "./neighbors";
+import { deserterEvent, favorEvent, neighborEvent, ultimatumEvent } from "./envoys";
+import { guardMult, lightBonus, mountDps, mountEnergy, type GunId, type Mount } from "./arsenal";
+import { arrive, flagraEvent, gateDawn, roleName, type Clue, type Newcomer, type Secret } from "./gate";
+import {
+  forecastNight,
+  hordeBase,
+  newGear,
+  saveDawn,
+  startNight,
+  tickNight,
+  type Fall,
+  type Fallen,
+  type NightForecast,
+  type NightReport,
+  type Wave,
+} from "./night";
 
 export type ResKey = "comida" | "madeira" | "metal" | "energia" | "sucata";
 export const RES_KEYS: ResKey[] = ["comida", "madeira", "metal", "energia", "sucata"];
@@ -141,6 +160,9 @@ export const BUILDINGS: Record<BuildingType, BuildingDef> = {
     color: "#96603a", roof: "#5d3a5a",
   },
 };
+const MASC: BuildingType[] = ["gerador", "mercado", "hospital", "laboratorio", "quartel"];
+/** "o Quartel", "a Oficina": para escrever frases. */
+export const theBuilding = (type: BuildingType) => `${MASC.includes(type) ? "o" : "a"} ${BUILDINGS[type].name}`;
 export const BUILDING_ORDER: BuildingType[] = [
   "fazenda", "serraria", "casa", "muralha", "torre", "mercado",
   "oficina", "gerador", "taverna", "quartel", "hospital", "laboratorio",
@@ -194,6 +216,13 @@ export interface Survivor {
   buildingId: number | null;
   away: boolean; // em expedição
   hue: number; // cor da roupa no canvas
+  since?: number; // dia em que entrou (quem fundou a cidade não tem)
+  trusted?: boolean; // já provou que é de confiança
+  // o que a pessoa não conta para ninguém
+  secret?: Secret;
+  from?: VilaId; // para quem o espião trabalha
+  turns?: number; // noite em que a mordida vence
+  crimes?: number;
 }
 
 export interface Legend {
@@ -252,10 +281,31 @@ export interface GameState {
   legendIds: number[];
   nextCaravanDay: number;
   expedition: Expedition | null;
-  wave: { total: number; alive: number; zombieHp: number; zombieDps: number; killProgress: number; killed: number; breached: boolean; bossHp: number; bossMaxHp: number; bossKilled: boolean; angle: number } | null;
+  wave: Wave | null;
+  breach: number | null; // rumo (rad) da brecha enquanto a muralha está no chão
+  report: NightReport | null; // balanço da última noite
+  fallen: Fallen[]; // quem morreu, do mais recente ao mais antigo
+  fall: Fall | null; // a cidade caiu: o jogo espera a decisão do líder
+  secondChance: boolean; // ainda dá para voltar ao amanhecer nesta cidade
+  dawn: string | null; // cópia do estado no último amanhecer
   pendingEvent: string | null;
+  eventQueue: string[]; // decisões que esperam a vez
+  guns: Partial<Record<GunId, number>>; // armas do líder e o nível de cada uma
+  gun: GunId; // a que está na mão
+  mounts: (Mount | null)[]; // armas fixas, por vaga na muralha
+  guardGear: number; // nível do equipamento da guarda
+  vilas: Vila[];
+  threat: Threat | null; // saque anunciado
+  nextRaidDay: number;
+  gate: Newcomer[]; // quem espera no portão
+  clues: Clue[]; // o que sumiu e o que viram
+  rumors: { day: number; text: string; good: boolean }[]; // o que a estrada vai contar
+  watch: number | null; // morador que a guarda vigia esta noite
   log: LogEntry[];
-  stats: { zombiesKilled: number; trades: number; expeditions: number; buildingsBuilt: number; survivorsRecruited: number; upgrades: number };
+  stats: {
+    zombiesKilled: number; trades: number; expeditions: number; buildingsBuilt: number; survivorsRecruited: number; upgrades: number;
+    heroKills: number; saved: number; lost: number; taken: number; raidsWon: number; caught: number; arms: number;
+  };
   missions: Mission[];
   achievements: string[];
   lastSeenAt: number;
@@ -276,6 +326,16 @@ const NAMES = [
   "Adriana", "Fernando", "Luciana", "Antônio", "Cíntia", "Jorge", "Valéria", "Otávio",
   "Rita", "Hugo", "Nádia", "Igor", "Sônia", "Caio", "Lívia", "Tomás",
 ];
+const WOMEN = new Set(["Beatriz", "Aline", "Tatiane", "Simone", "Michele", "Elaine"]);
+export const isWoman = (name: string) => {
+  const first = name.split(" ")[0] ?? name;
+  return WOMEN.has(first) || first.endsWith("a");
+};
+/** "ferido(a)" vira "ferida" ou "ferido", conforme a pessoa. */
+export const agree = (name: string, text: string) => text.replace(/o\(a\)/g, isWoman(name) ? "a" : "o");
+/** "Rita, Hugo e Bia". */
+export const joinNames = (names: string[]) =>
+  names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} e ${names[names.length - 1]}`;
 const ROLES: Role[] = ["fazendeiro", "lenhador", "ferreiro", "engenheiro", "medico", "comerciante", "guarda", "cientista", "taverneiro"];
 const TRAITS: Trait[] = ["trabalhador", "forte", "sortudo", "carismatico", "resistente", "genio"];
 
@@ -342,9 +402,30 @@ export function newGame(): GameState {
     nextCaravanDay: 2,
     expedition: null,
     wave: null,
+    breach: null,
+    report: null,
+    fallen: [],
+    fall: null,
+    secondChance: true,
+    dawn: null,
     pendingEvent: null,
+    eventQueue: [],
+    guns: { carabina: 1 },
+    gun: "carabina",
+    mounts: [],
+    guardGear: 1,
+    vilas: newVilas(),
+    threat: null,
+    nextRaidDay: 5,
+    gate: [],
+    clues: [],
+    rumors: [],
+    watch: null,
     log: [],
-    stats: { zombiesKilled: 0, trades: 0, expeditions: 0, buildingsBuilt: 0, survivorsRecruited: 0, upgrades: 0 },
+    stats: {
+      zombiesKilled: 0, trades: 0, expeditions: 0, buildingsBuilt: 0, survivorsRecruited: 0, upgrades: 0,
+      heroKills: 0, saved: 0, lost: 0, taken: 0, raidsWon: 0, caught: 0, arms: 0,
+    },
     missions: [],
     achievements: [],
     lastSeenAt: Date.now(),
@@ -369,6 +450,7 @@ export function newGame(): GameState {
   addLog(s, "Vocês levantaram as primeiras paredes. A noite vem aí — reforcem a defesa.", "info");
   const seller = s.survivors.find((x) => x.role === "comerciante");
   if (seller) addLog(s, `${seller.name} já está vendendo o excedente no mercado para viajantes.`, "trade");
+  saveDawn(s);
   return s;
 }
 
@@ -464,7 +546,7 @@ export function consumptionPerDay(s: GameState): { comida: number; energia: numb
   const winter = seasonOf(s.day).id === "inverno" ? 1.3 : 1;
   return {
     comida: s.survivors.length * 2.2 * decree * winter,
-    energia: s.buildings.filter((b) => ["laboratorio", "hospital", "torre"].includes(b.type)).length * 9,
+    energia: s.buildings.filter((b) => ["laboratorio", "hospital", "torre"].includes(b.type)).length * 9 + mountEnergy(s),
   };
 }
 
@@ -482,21 +564,27 @@ export function wallMax(s: GameState): number {
   return Math.round(hp);
 }
 
+// dano por segundo no nível 1, com a equipe completa
+const TOWER_DPS = 2.6;
+const BARRACKS_DPS = 1.6;
+const GUARD_DPS = 0.7;
 export function defenseDps(s: GameState): number {
-  let dps = 0;
+  const gear = guardMult(s);
+  let dps = mountDps(s);
   for (const b of s.buildings) {
-    if (b.type === "torre") dps += 2.1 * levelMult(b.level) * efficiency(s, b) * adjacencyBonus(s, b).mult * (b.hp / 100);
-    if (b.type === "quartel") dps += 1.25 * levelMult(b.level) * efficiency(s, b) * adjacencyBonus(s, b).mult * (b.hp / 100);
+    if (b.type === "torre") dps += TOWER_DPS * levelMult(b.level) * efficiency(s, b) * adjacencyBonus(s, b).mult * (b.hp / 100);
+    if (b.type === "quartel") dps += BARRACKS_DPS * (1 + (gear - 1) * 0.6) * levelMult(b.level) * efficiency(s, b) * adjacencyBonus(s, b).mult * (b.hp / 100);
   }
   for (const sv of s.survivors) {
     if (sv.away || sv.hp <= 5) continue;
     if (sv.role === "guarda") {
       const inQuartel = s.buildings.some((b) => b.id === sv.buildingId && b.type === "quartel");
       const inTorre = s.buildings.some((b) => b.id === sv.buildingId && b.type === "torre");
-      if (!inTorre) dps += (0.55 + 0.13 * (sv.level - 1)) * (inQuartel ? 2.1 : 1) * (sv.trait === "forte" ? 1.4 : 1);
+      if (!inTorre) dps += (GUARD_DPS + 0.15 * (sv.level - 1)) * gear * (inQuartel ? 2.1 : 1) * (sv.trait === "forte" ? 1.4 : 1);
     }
   }
   if (s.projects?.includes("torre-besta")) dps *= 1.14;
+  dps *= (1 + lightBonus(s)) * allyDefense(s);
   dps *= 1 + 0.04 * (s.legacy?.["muralha-lendaria"] ?? 0);
   dps *= 1 + 0.12 * (s.hero.skills["pontaria"] ?? 0);
   dps *= 1 + 0.12 * (s.research["balistica"] ?? 0);
@@ -539,7 +627,7 @@ export const SEASON_DAYS = 10;
 export const SEASONS: Record<SeasonId, { name: string; desc: string; color: string }> = {
   "calmaria": { name: "Calmaria", desc: "Dias tranquilos: produção +10% e moral em alta.", color: "#7ee081" },
   "feira": { name: "Feira dos Comerciantes", desc: "Caravanas toda hora, preços melhores — e mais barulho na cidade.", color: "#f5b942" },
-  "lua-sangue": { name: "Lua de Sangue", desc: "Hordas 45% maiores, mas o saque dos mortos rende 60% mais.", color: "#ff5d5d" },
+  "lua-sangue": { name: "Lua de Sangue", desc: "Hordas 30% maiores, mas o saque dos mortos rende 60% mais.", color: "#ff5d5d" },
   "inverno": { name: "Inverno Rigoroso", desc: "Fazendas rendem menos e o povo come mais; a horda vem menor e lenta.", color: "#9fd4e8" },
 };
 const SEASON_ORDER: SeasonId[] = ["calmaria", "feira", "lua-sangue", "inverno"];
@@ -589,17 +677,22 @@ export function foundNewEra(s: GameState): string | null {
     legends: s.legends,
     legendIds: s.legendIds,
     hero: s.hero,
+    guns: s.guns,
+    gun: s.gun,
     projects: s.projects,
     reputation: s.reputation,
     stats: s.stats,
     achievements: s.achievements,
+    fallen: s.fallen,
     tutorial: 99,
   };
   const fresh = newGame();
   Object.assign(s, fresh, carried);
+  s.wallHp = wallMax(s); // os talentos do líder já valem na muralha nova
   const seed = 1 + 0.6 * (s.legacy["sementeira"] ?? 0) + (s.era - 1) * 0.25;
   for (const k of RES_KEYS) s.resources[k] = Math.round(s.resources[k] * seed);
   addLog(s, `ERA ${s.era}: uma nova cidade nasce das cinzas da antiga. +${gain} de prestígio. As hordas serão maiores — e vocês, mais fortes.`, "good");
+  saveDawn(s);
   return null;
 }
 
@@ -667,6 +760,7 @@ export function noiseLevel(s: GameState): NoiseInfo {
     raw += v;
     byType.set(BUILDINGS[b.type].name, (byType.get(BUILDINGS[b.type].name) ?? 0) + v);
   }
+  raw += s.mounts.reduce((sum, m) => sum + (m?.id === "canhao" ? 4 : m?.id === "ninho" ? 2 : 0), 0);
   if (s.caravan) raw += 6;
   if (seasonOf(s.day).id === "feira") raw += 10;
   if (decreeActive(s, "festival")) raw += 14;
@@ -734,27 +828,31 @@ export function weatherOfDay(day: number): Weather {
 }
 
 // ---------- previsão da horda (escoteiros avisam antes da noite) ----------
-export interface HordeForecast {
+export interface HordeForecast extends NightForecast {
   min: number;
   max: number;
   boss: boolean;
+  /** Tranquila: sobra muralha. Perigosa: passa raspando. Brutal: a muralha cai. */
   threat: "tranquila" | "perigosa" | "brutal";
   noise: NoiseInfo;
   approach: string;
+  /** Vila que ataca esta noite, no lugar da horda. */
+  raid: VilaId | null;
 }
 export function hordeForecast(s: GameState): HordeForecast {
-  const tier = cityTier(s).index;
-  const noise = noiseLevel(s);
-  const seasonMult = seasonOf(s.day).id === "lua-sangue" ? 1.45 : seasonOf(s.day).id === "inverno" ? 0.82 : 1;
-  const base = (5 + s.day * 1.7) * (1 + tier * 0.16) * noise.hordeMult * seasonMult * (1 + 0.12 * ((s.era ?? 1) - 1));
+  const raid = raidTonight(s) ? s.threat : null;
+  const base = raid ? raidBase(s, raid) : hordeBase(s);
   const min = Math.max(4, Math.round(base * 0.85));
   const max = Math.max(min, Math.round(base * 1.25));
-  const zombieHp = 11 * Math.pow(1.085, Math.min(s.day - 1, 30)) * Math.pow(1.09, Math.max(0, s.day - 31));
-  const boss = s.day % 7 === 0;
-  const totalHp = max * zombieHp + (boss ? 240 * Math.pow(1.13, s.day - 1) * 0.6 : 0);
-  const capacity = Math.max(1, defenseDps(s)) * NIGHT_SECS;
-  const ratio = totalHp / capacity;
-  return { min, max, boss, threat: ratio < 0.75 ? "tranquila" : ratio < 1.35 ? "perigosa" : "brutal", noise, approach: approachLabel(hordeApproachAngle(s.day)) };
+  const night = forecastNight(s);
+  return {
+    ...night, min, max,
+    boss: raid ? raidTruck(s, raid) : s.day % 7 === 0,
+    threat: night.breachAt !== null ? "brutal" : night.wallEnd < 45 ? "perigosa" : "tranquila",
+    noise: noiseLevel(s),
+    approach: raid ? "pela estrada" : approachLabel(hordeApproachAngle(s.day)),
+    raid: raid?.from ?? null,
+  };
 }
 
 // ---------- bônus de vizinhança (prédios que se ajudam quando perto) ----------
@@ -806,7 +904,7 @@ export function survivorStory(sv: Survivor): string {
   const seed = Math.abs(Math.sin(sv.id * 91.7 + sv.name.length * 13.3) * 10000);
   const origin = STORY_ORIGIN[Math.floor(seed) % STORY_ORIGIN.length] ?? STORY_ORIGIN[0];
   const quirk = STORY_QUIRK[Math.floor(seed / 7) % STORY_QUIRK.length] ?? STORY_QUIRK[0];
-  return `${origin}; ${quirk}.`;
+  return agree(sv.name, `${origin}; ${quirk}.`);
 }
 
 export function heroXpNeed(level: number): number {
@@ -827,7 +925,7 @@ export function gainSurvivorXp(s: GameState, sv: Survivor, amount: number) {
   if (sv.xp >= need) {
     sv.xp -= need;
     sv.level++;
-    addLog(s, `${sv.name} (${ROLE_LABEL[sv.role]}) subiu para o nível ${sv.level}.`, "good");
+    addLog(s, `${sv.name} (${roleName(sv)}) subiu para o nível ${sv.level}.`, "good");
     if (sv.level >= 7 && !s.legendIds?.includes(sv.id)) {
       s.legendIds = [...(s.legendIds ?? []), sv.id];
       s.legends = [...(s.legends ?? []), {
@@ -842,7 +940,7 @@ export function gainSurvivorXp(s: GameState, sv: Survivor, amount: number) {
 // ---------- herói: talentos ----------
 export interface SkillDef { id: string; branch: string; name: string; desc: string }
 export const SKILLS: SkillDef[] = [
-  { id: "pontaria", branch: "Combate", name: "Pontaria", desc: "+12% de dano das defesas por ponto" },
+  { id: "pontaria", branch: "Combate", name: "Pontaria", desc: "+12% de dano das defesas e tiro mais forte por ponto" },
   { id: "muralha-viva", branch: "Combate", name: "Muralha Viva", desc: "+15% de vida da muralha por ponto" },
   { id: "cacador", branch: "Combate", name: "Caçador de Ruínas", desc: "+18% de loot em expedições por ponto" },
   { id: "logistica", branch: "Cidade", name: "Logística", desc: "+10% de produção de tudo por ponto" },
@@ -899,11 +997,19 @@ export const DESTINATIONS: DestDef[] = [
 ];
 
 // ---------- eventos de escolha ----------
+export interface EventChoice {
+  label: string;
+  /** O que essa escolha costuma dar. */
+  hint?: string;
+  /** Por que não dá para escolher agora. */
+  block?: (s: GameState) => string | null;
+  apply: (s: GameState) => string;
+}
 export interface EventDef {
   id: string;
   title: string;
   text: string;
-  choices: { label: string; apply: (s: GameState) => string }[];
+  choices: EventChoice[];
 }
 function hurtRandom(s: GameState, amount: number): string {
   const alive = s.survivors.filter((x) => !x.away);
@@ -913,31 +1019,6 @@ function hurtRandom(s: GameState, amount: number): string {
   return `${sv.name} se machucou.`;
 }
 export const EVENTS: EventDef[] = [
-  {
-    id: "forasteiro",
-    title: "Alguém no portão",
-    text: "Um forasteiro faminto bate no portão pedindo comida e um lugar para dormir. Ele diz que sabe trabalhar.",
-    choices: [
-      {
-        label: "Acolher (se houver vaga)",
-        apply: (s) => {
-          if (s.survivors.length >= popCap(s)) return "Sem vaga nas casas, vocês deram comida e ele seguiu viagem.";
-          const sv = makeSurvivor(s);
-          s.survivors.push(sv);
-          s.stats.survivorsRecruited++;
-          return `${sv.name} (${ROLE_LABEL[sv.role]}) entrou para a cidade!`;
-        },
-      },
-      {
-        label: "Dar comida e mandar seguir",
-        apply: (s) => { s.resources.comida = Math.max(0, s.resources.comida - 15); return "Ele agradeceu e sumiu na estrada. O moral subiu."; },
-      },
-      {
-        label: "Ignorar",
-        apply: (s) => { s.reputation = clamp(s.reputation - 5, 0, 100); return "O portão ficou fechado. Ninguém dormiu bem essa noite."; },
-      },
-    ],
-  },
   {
     id: "caixa",
     title: "Caixa de suprimentos",
@@ -993,30 +1074,6 @@ export const EVENTS: EventDef[] = [
     ],
   },
   {
-    id: "saqueadores",
-    title: "Saqueadores na estrada",
-    text: "Um grupo armado exige 60 de sucata como 'pedágio' para não atacar o mercado.",
-    choices: [
-      {
-        label: "Pagar o pedágio",
-        apply: (s) => { s.resources.sucata = Math.max(0, s.resources.sucata - 60); return "Eles foram embora rindo. A cidade ficou a salvo."; },
-      },
-      {
-        label: "Mandar a milícia",
-        apply: (s) => {
-          const power = defenseDps(s) * 10 + s.survivors.filter((x) => x.role === "guarda").length * 30;
-          if (power > 60 + s.day * 6) {
-            const loot = randi(50, 110);
-            s.resources.sucata += loot;
-            gainHeroXp(s, 35);
-            return `A milícia expulsou os saqueadores e pegou o butim: +${loot} de sucata!`;
-          }
-          return `A milícia apanhou feio. ${hurtRandom(s, 25)} ${hurtRandom(s, 20)}`;
-        },
-      },
-    ],
-  },
-  {
     id: "doente",
     title: "Morador doente",
     text: "Alguém acordou com febre alta e tosse. Pode ser só cansaço — ou pode espalhar pela cidade inteira.",
@@ -1066,46 +1123,6 @@ export const EVENTS: EventDef[] = [
     ],
   },
   {
-    id: "familia",
-    title: "Família na estrada",
-    text: "Uma família inteira pede entrada: gente trabalhadora, mas são bocas a mais para alimentar.",
-    choices: [
-      {
-        label: "Acolher quem couber",
-        apply: (s) => {
-          const room = popCap(s) - s.survivors.length;
-          if (room <= 0) return "Sem vaga nas casas, vocês deram comida para a viagem e eles seguiram.";
-          const n = Math.min(room, randi(2, 3));
-          const names: string[] = [];
-          for (let i = 0; i < n; i++) {
-            const sv = makeSurvivor(s);
-            s.survivors.push(sv);
-            s.stats.survivorsRecruited++;
-            names.push(`${sv.name} (${ROLE_LABEL[sv.role]})`);
-          }
-          s.reputation = clamp(s.reputation + 6, 0, 100);
-          return `${names.join(", ")} entraram para a cidade. A estrada já sabe: aqui acolhem.`;
-        },
-      },
-      {
-        label: "Dar comida e indicar o caminho",
-        apply: (s) => {
-          s.resources.comida = Math.max(0, s.resources.comida - 25);
-          s.reputation = clamp(s.reputation + 2, 0, 100);
-          return "Eles agradeceram e seguiram. Quem sabe voltam um dia.";
-        },
-      },
-      {
-        label: "Fechar o portão",
-        apply: (s) => {
-          s.reputation = clamp(s.reputation - 8, 0, 100);
-          for (const sv of s.survivors) sv.happiness = clamp(sv.happiness - 6, 0, 100);
-          return "O portão ficou fechado. A notícia corre a estrada — e o moral caiu.";
-        },
-      },
-    ],
-  },
-  {
     id: "decreto",
     title: "Conselho da cidade",
     text: "Os moradores pedem uma decisão para hoje: apertar o cinto, trabalhar dobrado, festejar ou ficar em silêncio para a horda não ouvir.",
@@ -1137,6 +1154,22 @@ export const EVENTS: EventDef[] = [
   },
 ];
 
+/** Eventos montados na hora, com o que está acontecendo ("flagra:12" é o flagra do morador 12). */
+const LIVE: Record<string, (s: GameState, arg: string) => EventDef | null> = {
+  ultimato: ultimatumEvent, favor: favorEvent, fugitivo: deserterEvent, flagra: flagraEvent,
+};
+export function currentEvent(s: GameState): EventDef | null {
+  if (!s.pendingEvent) return null;
+  const [kind = "", arg = ""] = s.pendingEvent.split(":");
+  return LIVE[kind]?.(s, arg) ?? EVENTS.find((e) => e.id === s.pendingEvent) ?? null;
+}
+/** Uma decisão por vez: as outras esperam na fila. */
+export function queueEvent(s: GameState, id: string) {
+  if (s.pendingEvent) s.eventQueue.push(id);
+  else s.pendingEvent = id;
+}
+const nextEvent = (s: GameState) => { s.pendingEvent = s.eventQueue.shift() ?? null; };
+
 // ---------- caravana ----------
 const MERCHANTS: [string, string][] = [
   ["Dona Zefa", "Trouxe coisa boa, meu filho. Preço de amiga, só hoje."],
@@ -1158,7 +1191,7 @@ export function spawnCaravan(s: GameState) {
   for (const res of picks) {
     const amount = Math.round((60 + s.day * 14) * rand(0.8, 1.3) * bonus);
     const scarcity = clamp(1.25 - s.resources[res] / 500, 0.8, 1.25);
-    const cost = Math.round(amount * RES_BASE_PRICE[res] * rand(0.7, 0.95) * scarcity / repBonus);
+    const cost = Math.round(amount * RES_BASE_PRICE[res] * rand(0.7, 0.95) * scarcity * (pactWith(s, "porto") ? 0.9 : 1) / repBonus);
     offers.push({
       id: s.nextId++, kind: "resource", res, amount, cost, done: false,
       label: `${amount} de ${RES_LABEL[res].toLowerCase()} por ${cost} de sucata`,
@@ -1169,7 +1202,7 @@ export function spawnCaravan(s: GameState) {
   offers.push({
     id: s.nextId++, kind: "recruit", survivor: recruit, done: false,
     cost: Math.round((90 + recruit.level * 45) / bonus),
-    label: `${recruit.name} (${ROLE_LABEL[recruit.role]} nv. ${recruit.level}) quer ficar na cidade`,
+    label: `${recruit.name}, ${roleName(recruit).toLowerCase()} de nível ${recruit.level}, quer ficar. ${merchant} garante que é gente de confiança`,
   });
   offers.push({
     id: s.nextId++, kind: "crate", done: false,
@@ -1181,58 +1214,45 @@ export function spawnCaravan(s: GameState) {
 }
 
 // ---------- simulação ----------
-export interface TickFx { toasts: string[]; sound: "wave" | "dawn" | "event" | null }
-
-function startNight(s: GameState, fx: TickFx) {
-  const tier = cityTier(s).index;
-  const seasonMult = seasonOf(s.day).id === "lua-sangue" ? 1.45 : seasonOf(s.day).id === "inverno" ? 0.82 : 1;
-  const total = Math.max(4, Math.round((5 + s.day * 1.7) * (1 + tier * 0.16) * noiseLevel(s).hordeMult * seasonMult * (1 + 0.12 * ((s.era ?? 1) - 1)) * rand(0.85, 1.25)));
-  const isBossNight = s.day % 7 === 0;
-  const bossMaxHp = isBossNight ? 240 * Math.pow(1.13, s.day - 1) : 0;
-  s.wave = {
-    total,
-    alive: total,
-    zombieHp: 11 * Math.pow(1.085, Math.min(s.day - 1, 30)) * Math.pow(1.09, Math.max(0, s.day - 31)),
-    zombieDps: 0.3 * Math.pow(1.05, s.day - 1),
-    killProgress: 0,
-    killed: 0,
-    breached: false,
-    bossHp: bossMaxHp,
-    bossMaxHp,
-    bossKilled: false,
-    angle: hordeApproachAngle(s.day),
-  };
-  if (isBossNight) {
-    addLog(s, "Um COLOSSO vem com a horda esta noite. Se ele cair, o saque é enorme.", "war");
-    fx.toasts.push("Noite do Colosso! Um zumbi gigante se aproxima!");
-  }
-  addLog(s, `A noite caiu. ${total} mortos vêm ${approachLabel(hordeApproachAngle(s.day))} para a muralha...`, "war");
-  fx.toasts.push(`Noite do dia ${s.day}: ${total} zumbis vindo!`);
-  fx.sound = "wave";
-}
+export interface TickFx { toasts: string[]; sound: "wave" | "raid" | "dawn" | "event" | "knock" | "breach" | "siege" | "blast" | "loss" | "fall" | null }
 
 function startDay(s: GameState, fx: TickFx) {
   const wave = s.wave;
   s.wave = null;
   s.day++;
+  const raid = wave?.kind === "saque";
   if (wave) {
     let loot = Math.round(wave.killed * rand(0.8, 1.6) * (1 + s.day * 0.02)
-      * (seasonOf(s.day).id === "lua-sangue" ? 1.6 : 1));
-    if (wave.bossKilled) {
-      const bossLoot = Math.round(160 * Math.pow(1.14, s.day - 1));
+      * (raid ? 1.9 : seasonOf(s.day).id === "lua-sangue" ? 1.6 : 1)); // gente armada carrega mais que zumbi
+    if (raid) {
+      const metal = Math.round(wave.killed * rand(0.7, 1.1) + (wave.bossKilled ? 25 + s.day * 3 : 0));
+      s.resources.metal += metal;
+      wave.metal = metal;
+      if (wave.bossKilled) gainHeroXp(s, 40);
+    } else if (wave.bossKilled) {
+      const bossLoot = Math.round(120 + 8 * Math.pow(s.day, 1.35));
       loot += bossLoot;
       s.prestige += 1;
       addLog(s, `O Colosso caiu! Saque lendário: +${bossLoot} de sucata e +1 de prestígio.`, "good");
       gainHeroXp(s, 60);
     }
     s.resources.sucata += loot;
-    gainHeroXp(s, 18 + wave.killed * 1.6);
-    if (wave.breached) {
-      addLog(s, `Amanheceu. A muralha caiu e ${wave.alive} zumbis entraram. Saquearam ${loot} de sucata dos corpos.`, "bad");
-      fx.toasts.push("A muralha caiu essa noite. Repare e reforce!");
+    gainHeroXp(s, 18 + wave.killed * 1.6 + wave.byHero * 0.8);
+    s.report = {
+      day: s.day - 1, total: wave.total, killed: wave.killed, byHero: wave.byHero, loot, breached: wave.breached,
+      boss: wave.bossMaxHp > 0 ? (wave.bossKilled ? "caiu" : "fugiu") : null,
+      dead: wave.dead, saved: wave.saved.filter((name) => !wave.dead.includes(name) && !wave.taken.includes(name)),
+      kind: wave.kind, from: wave.from, fled: wave.fled, taken: wave.taken, stolen: wave.stolen, metal: wave.metal,
+    };
+    if (raid) {
+      addLog(s, wave.breached
+        ? "Amanheceu. O portão está no chão, e os saqueadores já vão longe com o que pegaram."
+        : `Amanheceu no dia ${s.day}. O portão segurou o saque: +${loot} de sucata e +${wave.metal} de metal deixados para trás.`, wave.breached ? "bad" : "good");
+      afterRaid(s, wave);
+    } else if (wave.breached) {
+      addLog(s, `Amanheceu. A muralha caiu na noite passada. Vocês juntaram ${loot} de sucata dos corpos.`, "bad");
     } else {
       addLog(s, `Amanheceu no dia ${s.day}. ${wave.killed} zumbis abatidos, +${loot} de sucata saqueada.`, "good");
-      fx.toasts.push(`Dia ${s.day}! Noite vencida: +${loot} de sucata`);
     }
   }
   fx.sound = "dawn";
@@ -1259,16 +1279,8 @@ function startDay(s: GameState, fx: TickFx) {
     s.nextCaravanDay = s.day + Math.max(1, randi(3, 4) - Math.min(1, s.hero.skills["carisma"] ?? 0) - (s.projects.includes("radio") ? 1 : 0) - (seasonOf(s.day).id === "feira" ? 2 : 0));
     fx.toasts.push("Uma caravana chegou ao mercado!");
   }
-  // Novo sobrevivente espontâneo
-  if (s.survivors.length < popCap(s) && Math.random() < 0.4) {
-    const sv = makeSurvivor(s);
-    s.survivors.push(sv);
-    s.stats.survivorsRecruited++;
-    addLog(s, `${sv.name} (${ROLE_LABEL[sv.role]}) ouviu falar da cidade e veio morar aqui.`, "good");
-    fx.toasts.push(`${sv.name} chegou para morar na cidade!`);
-  }
-  // Alguém muito infeliz pode ir embora
-  const unhappy = s.survivors.filter((x) => x.happiness < 15 && !x.away);
+  // Alguém muito infeliz pode ir embora (menos os últimos: esses não abandonam a cidade)
+  const unhappy = s.survivors.length > 3 ? s.survivors.filter((x) => x.happiness < 15 && !x.away && !x.secret) : [];
   if (unhappy.length && Math.random() < 0.5) {
     const sv = pick(unhappy);
     s.survivors = s.survivors.filter((x) => x.id !== sv.id);
@@ -1276,17 +1288,22 @@ function startDay(s: GameState, fx: TickFx) {
   }
   // Decreto valeu só até o amanhecer
   if (s.decree && s.day > s.decree.untilDay) s.decree = null;
+  // Vizinhos e portão: recado de saque vem antes de tudo
+  const news = neighborsDawn(s, fx);
+  if (news) queueEvent(s, news);
+  gateDawn(s, fx);
   // Evento de decisão: garantido a cada poucos dias, às vezes de surpresa
-  if (!s.pendingEvent && (s.day >= (s.nextEventDay ?? 2) || Math.random() < 0.22)) {
-    s.pendingEvent = pick(EVENTS).id;
+  if (!s.pendingEvent && !raidTonight(s) && (s.day >= (s.nextEventDay ?? 2) || Math.random() < 0.22)) {
+    s.pendingEvent = (Math.random() < 0.38 ? neighborEvent(s) : null) ?? pick(EVENTS).id;
     s.nextEventDay = s.day + randi(2, 4);
-    fx.sound = "event";
   }
+  if (s.pendingEvent) fx.sound = "event";
   // Moral/comida do amanhecer
   if (s.resources.comida <= 0) {
     addLog(s, "Sem comida! Todo mundo acordou de barriga vazia.", "bad");
     fx.toasts.push("Sem comida! Plante mais ou compre no mercado.");
   }
+  saveDawn(s);
 }
 
 function finishExpedition(s: GameState, fx: TickFx) {
@@ -1296,6 +1313,10 @@ function finishExpedition(s: GameState, fx: TickFx) {
   s.stats.expeditions++;
   const members = s.survivors.filter((x) => exp.memberIds.includes(x.id));
   for (const m of members) m.away = false;
+  if (exp.destId.startsWith(RESCUE)) {
+    finishRescue(s, exp, members, fx);
+    return;
+  }
   const sortudo = members.some((m) => m.trait === "sortudo") ? 1.35 : 1;
   const destDef = DESTINATIONS.find((d) => d.id === exp.destId);
   const lootMult = exp.lootMult * sortudo * (1 + 0.18 * (s.hero.skills["cacador"] ?? 0)) * (1 + s.day * 0.05)
@@ -1318,11 +1339,12 @@ function finishExpedition(s: GameState, fx: TickFx) {
       extra += ` ${m.name} voltou ferido.`;
     }
   }
-  if (Math.random() < exp.risk * 0.55 && s.survivors.length < popCap(s)) {
-    const sv = makeSurvivor(s);
-    s.survivors.push(sv);
-    s.stats.survivorsRecruited++;
-    extra += ` Resgataram ${sv.name} (${ROLE_LABEL[sv.role]}), que agora mora aqui!`;
+  if (Math.random() < exp.risk * 0.6 && s.gate.length < 4) {
+    const [n] = arrive(s, 1, { ruins: true, tale: `Estava nas ruínas quando a sua gente me achou. Devo a vida a eles.` });
+    if (n) {
+      n.held = s.phase === "noite"; // de noite, só pela guarita
+      extra += ` Trouxeram ${n.sv.name}, que espera no portão.`;
+    }
   }
   if (exp.destId === "hospital-ruinas") {
     for (const m of members) m.hp = clamp(m.hp + 35, 1, 100);
@@ -1340,8 +1362,10 @@ function finishExpedition(s: GameState, fx: TickFx) {
 
 export function tickGame(s: GameState, dt: number): TickFx {
   const fx: TickFx = { toasts: [], sound: null };
-  if (s.pendingEvent) return fx; // pausa durante evento
+  while (s.pendingEvent && !currentEvent(s)) nextEvent(s); // o assunto se resolveu sozinho
+  if (s.pendingEvent || s.fall) return fx; // pausa durante evento e quando a cidade cai
   s.phaseT += dt;
+  if (s.wallHp > 0) s.breach = null; // muralha de pé de novo: a brecha fechou
 
   // Produção contínua (à noite rende 35%: quase todo mundo dorme)
   const prod = productionPerDay(s);
@@ -1358,7 +1382,7 @@ export function tickGame(s: GameState, dt: number): TickFx {
 
   // XP de trabalho + cura + moral
   const hasHospital = s.buildings.some((b) => b.type === "hospital");
-  const healRate = (hasHospital ? 0.55 : 0.12) * (1 + 0.4 * (s.hero.skills["medicina"] ?? 0)) * (1 + 0.25 * (s.research["medicina-av"] ?? 0));
+  const healRate = (hasHospital ? 0.55 : 0.12) * (pactWith(s, "luz") ? 1.35 : 1) * (1 + 0.4 * (s.hero.skills["medicina"] ?? 0)) * (1 + 0.25 * (s.research["medicina-av"] ?? 0));
   const hasTaverna = s.buildings.some((b) => b.type === "taverna");
   const housed = s.survivors.length <= popCap(s);
   const fed = s.resources.comida > 0;
@@ -1423,61 +1447,15 @@ export function tickGame(s: GameState, dt: number): TickFx {
       const m = members.length ? pick(members) : undefined;
       if (m) {
         m.hp = clamp(m.hp - randi(8, 20) * (m.flaw === "desastrado" ? 1.5 : 1), 1, 100);
-        addLog(s, `${m.name} foi atacado(a) na estrada durante a noite e voltou mancando.`, "bad");
+        addLog(s, agree(m.name, `${m.name} foi atacado(a) na estrada durante a noite e voltou mancando.`), "bad");
         fx.toasts.push("A expedição foi atacada na estrada!");
       }
     }
     if (s.expedition.leftSecs <= 0) finishExpedition(s, fx);
   }
 
-  // Noite: a horda
-  if (s.phase === "noite" && s.wave) {
-    const wave = s.wave;
-    const dps = defenseDps(s);
-    if (wave.bossHp > 0) {
-      wave.bossHp -= dps * 0.45 * dt;
-      if (wave.bossHp <= 0 && !wave.bossKilled) {
-        wave.bossKilled = true;
-        s.stats.zombiesKilled++;
-        addLog(s, "O COLOSSO CAIU! A cidade inteira gritou.", "good");
-        fx.toasts.push("O Colosso caiu!");
-      }
-    }
-    wave.killProgress += ((wave.bossHp > 0 ? dps * 0.55 : dps) / wave.zombieHp) * dt;
-    while (wave.killProgress >= 1 && wave.alive > 0) {
-      wave.killProgress -= 1;
-      wave.alive--;
-      wave.killed++;
-      s.stats.zombiesKilled++;
-    }
-    if (wave.alive > 0) {
-      const rampSecs = weatherOfDay(s.day) === "neblina" ? 4.5 : weatherOfDay(s.day) === "chuva" || seasonOf(s.day).id === "inverno" ? 13 : 9;
-      const ramp = clamp(s.phaseT / rampSecs, 0, 1); // tempo até chegarem na muralha
-      const dmg = (wave.alive * wave.zombieDps + (wave.bossHp > 0 ? 2.4 * Math.pow(1.05, s.day - 1) : 0)) * ramp * dt;
-      if (s.wallHp > 0) {
-        s.wallHp = Math.max(0, s.wallHp - dmg);
-        if (s.wallHp <= 0 && !wave.breached) {
-          wave.breached = true;
-          addLog(s, "A MURALHA CAIU! Os mortos estão dentro da cidade!", "war");
-          fx.toasts.push("A muralha caiu! Defendam as casas!");
-          fx.sound = "wave";
-        }
-      } else {
-        // Dentro da cidade: quebram prédios e machucam gente
-        if (Math.random() < dt * 0.35) {
-          const b = pick(s.buildings);
-          if (b) {
-            b.hp = clamp(b.hp - rand(4, 11), 5, 100);
-            addLog(s, `Zumbis estão destruindo ${BUILDINGS[b.type].name} (integridade ${Math.round(b.hp)}%).`, "war");
-          }
-          if (Math.random() < 0.5) {
-            const msg = hurtRandom(s, randi(8, 22));
-            if (msg) addLog(s, msg, "bad");
-          }
-        }
-      }
-    }
-  }
+  tickNight(s, dt, fx);
+  if (s.fall) return fx;
 
   // Transições de fase
   if (s.phase === "dia" && s.phaseT >= DAY_SECS) {
@@ -1525,7 +1503,7 @@ export function buildAt(s: GameState, plot: number, type: BuildingType): string 
   const b: Building = { id: s.nextId++, type, level: 1, plot, hp: 100 };
   s.buildings.push(b);
   s.stats.buildingsBuilt++;
-  if (type === "muralha") s.wallHp += 205;
+  if (type === "muralha") s.wallHp = Math.min(wallMax(s), s.wallHp + 205);
   gainHeroXp(s, 12);
   addLog(s, `${BUILDINGS[type].name} construído!`, "good");
   // Puxa um morador desempregado da profissão certa
@@ -1547,7 +1525,7 @@ export function upgradeBuilding(s: GameState, buildingId: number): string | null
   b.level++;
   s.stats.upgrades++;
   b.hp = clamp(b.hp + 40, 0, 100);
-  if (b.type === "muralha") s.wallHp += 205 * levelMult(b.level);
+  if (b.type === "muralha") s.wallHp = Math.min(wallMax(s), s.wallHp + 205 * levelMult(b.level));
   gainHeroXp(s, 10 + b.level * 2);
   addLog(s, `${BUILDINGS[b.type].name} melhorado para o nível ${b.level}!`, "good");
   return null;
@@ -1561,7 +1539,7 @@ export function repairBuilding(s: GameState, buildingId: number): string | null 
   if (!canAfford(s, cost)) return "Sem madeira/metal para reparar.";
   payCost(s, cost);
   b.hp = 100;
-  addLog(s, `${BUILDINGS[b.type].name} reparado por completo.`, "good");
+  addLog(s, `${BUILDINGS[b.type].name} ${MASC.includes(b.type) ? "reparado" : "reparada"} por completo.`, "good");
   return null;
 }
 
@@ -1577,14 +1555,18 @@ export function demolishBuilding(s: GameState, buildingId: number): string | nul
   return null;
 }
 
+export function wallRepairCost(s: GameState): { madeira: number; metal: number } {
+  const missing = Math.max(0, wallMax(s) - s.wallHp);
+  return { madeira: Math.ceil(missing * 0.16), metal: Math.ceil(missing * 0.05) };
+}
 export function repairWall(s: GameState): string | null {
-  const max = wallMax(s);
-  if (s.wallHp >= max) return "A muralha já está inteira.";
-  const missing = max - s.wallHp;
-  const cost = { madeira: Math.ceil(missing * 0.16), metal: Math.ceil(missing * 0.05) };
+  if (s.wallHp >= wallMax(s)) return "A muralha já está inteira.";
+  if (s.phase === "noite") return "Com a horda na porta, só dá para remendar. O reparo completo é de dia.";
+  const cost = wallRepairCost(s);
   if (!canAfford(s, cost)) return `Falta recurso: precisa de ${cost.madeira} de madeira e ${cost.metal} de metal.`;
   payCost(s, cost);
-  s.wallHp = max;
+  s.wallHp = wallMax(s);
+  s.breach = null;
   addLog(s, "Muralha reparada e reforçada. Que venha a noite.", "good");
   return null;
 }
@@ -1650,9 +1632,11 @@ export function buyCaravanOffer(s: GameState, offerId: number): string | null {
   } else if (offer.kind === "recruit" && offer.survivor) {
     const sv = offer.survivor;
     sv.id = s.nextId++;
+    sv.since = s.day;
+    sv.trusted = true; // quem vem com a caravana tem quem responda por ele
     s.survivors.push(sv);
     s.stats.survivorsRecruited++;
-    addLog(s, `${sv.name} (${ROLE_LABEL[sv.role]} nv. ${sv.level}) decidiu ficar na cidade!`, "good");
+    addLog(s, `${sv.name} (${roleName(sv)}, nível ${sv.level}) decidiu ficar na cidade!`, "good");
   } else if (offer.kind === "crate") {
     const pool: ResKey[] = ["comida", "madeira", "metal", "energia"];
     const res = pick(pool);
@@ -1721,12 +1705,13 @@ export function buySkill(s: GameState, id: string): string | null {
 }
 
 export function applyEventChoice(s: GameState, choiceIndex: number): string {
-  const ev = EVENTS.find((e) => e.id === s.pendingEvent);
-  s.pendingEvent = null;
-  if (!ev) return "";
-  const choice = ev.choices[choiceIndex] ?? ev.choices[0];
-  const result = choice ? choice.apply(s) : "";
-  addLog(s, result, "info");
+  const ev = currentEvent(s);
+  const choice = ev?.choices[choiceIndex] ?? ev?.choices[0];
+  const block = choice?.block?.(s);
+  if (block) return `${block}.`; // a pergunta continua na mesa
+  nextEvent(s);
+  const result = choice?.apply(s) ?? "";
+  if (result) addLog(s, result, "info");
   return result;
 }
 
@@ -1749,17 +1734,21 @@ function missionMetric(s: GameState, kind: string): number {
     case "trades": return s.stats.trades;
     case "expeditions": return s.stats.expeditions;
     case "recruit": return s.stats.survivorsRecruited;
+    case "hero": return s.stats.heroKills;
+    case "arms": return s.stats.arms;
     default: return 0;
   }
 }
 
 const MISSION_DEFS: { kind: string; label: (t: number) => string; target: (day: number) => number }[] = [
-  { kind: "zombies", label: (t) => `Abata ${t} zumbis`, target: (d) => Math.round(6 + d * 2.2) },
+  { kind: "zombies", label: (t) => `Abata ${t} inimigos`, target: (d) => Math.round(6 + d * 2.2) },
   { kind: "upgrade", label: (t) => `Melhore prédios ${t === 1 ? "1 vez" : `${t} vezes`}`, target: () => randi(1, 3) },
   { kind: "build", label: () => "Construa 1 prédio novo", target: () => 1 },
   { kind: "trades", label: (t) => `Feche ${t} negócios no comércio`, target: () => randi(2, 5) },
   { kind: "expeditions", label: (t) => `Complete ${t === 1 ? "1 expedição" : `${t} expedições`}`, target: () => randi(1, 2) },
   { kind: "recruit", label: () => "Receba 1 morador novo", target: () => 1 },
+  { kind: "arms", label: () => "Melhore ou monte 1 arma", target: () => 1 },
+  { kind: "hero", label: (t) => `Abata ${t} inimigos com seus tiros`, target: (d) => Math.min(20, 3 + Math.floor(d / 2)) },
 ];
 
 export function generateMissions(s: GameState) {
@@ -1820,6 +1809,13 @@ export const ACHIEVEMENTS: AchievementDef[] = [
   { id: "heroi-10", name: "Lenda Viva", desc: "Alcance o nível 10 de herói", reward: 700, check: (s) => s.hero.level >= 10 },
   { id: "muralha-5", name: "Fortaleza", desc: "Tenha uma Muralha nível 5", reward: 350, check: (s) => s.buildings.some((b) => b.type === "muralha" && b.level >= 5) },
   { id: "lab-3", name: "Ciência Viva", desc: "Tenha um Laboratório nível 3", reward: 350, check: (s) => labLevel(s) >= 3 },
+  { id: "gatilho-50", name: "Dedo no Gatilho", desc: "Abata 50 zumbis com seus tiros", reward: 150, check: (s) => s.stats.heroKills >= 50 },
+  { id: "salvou-5", name: "Ninguém Fica para Trás", desc: "Salve 5 moradores cercados", reward: 300, check: (s) => s.stats.saved >= 5 },
+  { id: "arsenal", name: "Armeiro", desc: "Tenha uma arma sua no nível 5", reward: 400, check: (s) => Object.values(s.guns).some((n) => n >= 5) },
+  { id: "muralha-armada", name: "Muralha Armada", desc: "Monte 4 armas na muralha", reward: 300, check: (s) => s.mounts.filter(Boolean).length >= 4 },
+  { id: "saque-3", name: "Portão Fechado", desc: "Repila 3 saques", reward: 350, check: (s) => s.stats.raidsWon >= 3 },
+  { id: "olho-vivo", name: "Olho Vivo", desc: "Desmascare 3 infiltrados", reward: 350, check: (s) => s.stats.caught >= 3 },
+  { id: "pacto", name: "Boa Vizinhança", desc: "Firme um pacto com outra vila", reward: 250, check: (s) => s.vilas.some((v) => v.pact) },
   { id: "colosso", name: "Matador de Colossos", desc: "Sobreviva a uma noite do Colosso (dia 7+)", reward: 500, check: (s) => s.day >= 8 },
 ];
 
@@ -1840,6 +1836,25 @@ export function normalizeState(s: GameState): GameState {
   s.missions ??= [];
   s.achievements ??= [];
   s.stats.upgrades ??= 0;
+  s.stats.heroKills ??= 0;
+  s.stats.saved ??= 0;
+  s.stats.lost ??= 0;
+  s.stats.taken ??= 0;
+  s.stats.raidsWon ??= 0;
+  s.stats.caught ??= 0;
+  s.stats.arms ??= 0;
+  s.eventQueue ??= [];
+  s.guns ??= { carabina: 1 };
+  s.gun ??= "carabina";
+  s.mounts ??= [];
+  s.guardGear ??= 1;
+  s.vilas ??= newVilas();
+  s.threat ??= null;
+  s.nextRaidDay ??= s.day + 4;
+  s.gate ??= [];
+  s.clues ??= [];
+  s.rumors ??= [];
+  s.watch ??= null;
   s.reputation ??= 50;
   s.decree ??= null;
   s.projects ??= [];
@@ -1875,7 +1890,31 @@ export function normalizeState(s: GameState): GameState {
     s.wave.bossMaxHp ??= 0;
     s.wave.bossKilled ??= false;
     s.wave.angle ??= hordeApproachAngle(s.day);
+    s.wave.inside ??= 0;
+    s.wave.sieges ??= [];
+    s.wave.gear ??= newGear();
+    s.wave.byHero ??= 0;
+    s.wave.dead ??= [];
+    s.wave.saved ??= [];
+    s.wave.leva ??= 0;
+    s.wave.kind ??= "horda";
+    s.wave.from ??= null;
+    s.wave.fled ??= false;
+    s.wave.stolen ??= {};
+    s.wave.taken ??= [];
+    s.wave.turned ??= [];
+    s.wave.runner ??= null;
+    s.wave.runners ??= 0;
+    s.wave.tough ??= 1;
+    s.wave.metal ??= 0;
+    s.wave.gear.mags ??= {};
   }
+  s.breach ??= null;
+  s.report ??= null;
+  s.fallen ??= [];
+  s.fall ??= null;
+  s.secondChance ??= true;
+  s.dawn ??= null;
   if (!s.missions.length) generateMissions(s);
   return s;
 }

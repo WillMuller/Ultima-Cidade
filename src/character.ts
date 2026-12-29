@@ -5,63 +5,10 @@
 // O retrato do painel de Pessoas é renderizado da própria miniatura 3D.
 import * as THREE from "three";
 import { mergeAny } from "./merge";
+import { BOOTS, PANTS, appearanceFor, hashSeed, rngFrom, type Appearance } from "./appearance";
+import type { GunId } from "./arsenal";
 import { ROLE_COLOR, type Role, type Survivor } from "./game";
-
-export function hashSeed(text: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
-
-export function rngFrom(seed: number) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-const SKIN = ["#f6cfa5", "#eebd8f", "#dda06c", "#c07f4e", "#96592f", "#6f3f20"];
-const HAIR = ["#241a12", "#3a2718", "#5a3d22", "#7d5a33", "#a8844f", "#c9b189", "#8c8c8c", "#4a4a52", "#7a3324"];
-const PANTS = ["#39435a", "#4a4038", "#3c4a3a", "#5a4a3a", "#33383f", "#6b5a44", "#46586b"];
-const BOOTS = ["#3a2c20", "#2c2620", "#4c3826"];
-
-export interface Appearance {
-  skin: string;
-  hair: string;
-  hairStyle: number; // 0 curto, 1 longo, 2 coque, 3 moicano, 4 careca, 5 cacheado, 6 rabo de cavalo, 7 raspado
-  beard: boolean;
-  glasses: boolean;
-  height: number;
-  build: number;
-  shirt: string;
-  pants: string;
-  boots: string;
-}
-
-export function appearanceFor(sv: Pick<Survivor, "id" | "name" | "role" | "hue">): Appearance {
-  const rnd = rngFrom(hashSeed(`${sv.id}:${sv.name}:${sv.role}`));
-  const pick = <T,>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)] as T;
-  const shirt = new THREE.Color().setHSL(((sv.hue + (rnd() - 0.5) * 36) % 360) / 360, 0.48 + rnd() * 0.2, 0.34 + rnd() * 0.16);
-  return {
-    skin: pick(SKIN),
-    hair: pick(HAIR),
-    hairStyle: Math.floor(rnd() * 8),
-    beard: rnd() < 0.34,
-    glasses: sv.role === "cientista" || sv.role === "medico" ? rnd() < 0.65 : rnd() < 0.14,
-    height: 0.93 + rnd() * 0.15,
-    build: 0.86 + rnd() * 0.42,
-    shirt: `#${shirt.getHexString()}`,
-    pants: pick(PANTS),
-    boots: pick(BOOTS),
-  };
-}
+import { VILAS, type VilaId } from "./neighbors";
 
 export interface Figure {
   group: THREE.Group;
@@ -94,10 +41,11 @@ function limb(r: number, len: number, material: THREE.Material): THREE.Mesh {
 
 function buildHair(head: THREE.Group, app: Appearance, hairMat: THREE.Material, zombie: boolean) {
   const style = zombie ? (app.hairStyle % 3) : app.hairStyle;
-  const cap = (sy = 1, y = 0.055, z = -0.028) => {
-    const m = mesh(new THREE.SphereGeometry(0.215, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.58), hairMat, 0, y, z);
-    m.scale.set(0.98, sy, 1.02);
-    m.rotation.x = -0.16;
+  // calota por fora do crânio, inclinada para trás: testa livre, nuca coberta
+  const cap = (sy = 1, y = 0.092, z = -0.018) => {
+    const m = mesh(new THREE.SphereGeometry(0.222, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.53), hairMat, 0, y, z);
+    m.scale.set(0.97, 1.06 * sy, 1.03);
+    m.rotation.x = -0.46;
     head.add(m);
     return m;
   };
@@ -158,7 +106,7 @@ function buildHair(head: THREE.Group, app: Appearance, hairMat: THREE.Material, 
 }
 
 function roleGear(
-  role: Role, torso: THREE.Group, head: THREE.Group, armR: THREE.Group, app: Appearance,
+  role: Role, torso: THREE.Group, head: THREE.Group, armR: THREE.Group, app: Appearance, gear = 1,
 ) {
   const accent = mat(ROLE_COLOR[role], 0.7);
   const dark = mat("#2e2a26", 0.8);
@@ -246,9 +194,14 @@ function roleGear(
       const helmet = mesh(new THREE.SphereGeometry(0.235, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.6), mat("#5a6b7a", 0.4, 0.7), 0, 0.07, -0.01);
       head.add(helmet);
       head.add(mesh(new THREE.BoxGeometry(0.05, 0.16, 0.03), steel, 0, -0.02, 0.21)); // nasal
-      const chest = mesh(new THREE.CylinderGeometry(0.31, 0.35, 0.5, 16, 1, true), mat("#4a5a68", 0.45, 0.65), 0, 0.05, 0);
+      const chest = mesh(new THREE.CylinderGeometry(0.31, 0.35, 0.5, 16, 1, true), gear >= 5 ? mat("#2e3a33", 0.9) : mat("#4a5a68", 0.45, 0.65), 0, 0.05, 0);
       chest.scale.set(app.build, 1, 0.82);
       torso.add(chest);
+      if (gear >= 5) for (const sx of [-1, 1]) torso.add(mesh(new THREE.BoxGeometry(0.15, 0.17, 0.08), dark, sx * 0.13, -0.02, 0.27)); // bolsos do colete
+      if (gear > 1) {
+        armR.add(weapon((["besta", "carabina", "fuzil", "fuzil", "metralhadora"] as const)[gear - 2] ?? "metralhadora"));
+        break;
+      }
       const spear = new THREE.Group();
       spear.position.set(0, -0.7, 0.05);
       spear.add(mesh(new THREE.CylinderGeometry(0.026, 0.03, 2.1, 8), wood, 0, 0.55, 0));
@@ -287,6 +240,141 @@ function roleGear(
   }
 }
 
+/** Arma de mão. O cano segue o braço: com o braço erguido, aponta para a frente. */
+export function weapon(id: GunId | "fuzil"): THREE.Group {
+  const gun = new THREE.Group();
+  gun.position.set(-0.05, -0.62, 0.05);
+  const wood = mat("#5a3d22", 0.8), steel = mat("#6d7780", 0.35, 0.8), black = mat("#2b3033", 0.5, 0.5);
+  const barrel = (r: number, len: number, x: number, z: number, y = -0.05 - len / 2, m = steel) =>
+    gun.add(mesh(new THREE.CylinderGeometry(r, r, len, 10), m, x, y, z));
+  const part = (m: THREE.Material, w: number, h: number, d: number, x: number, y: number, z: number, rx = 0) => {
+    const p = mesh(new THREE.BoxGeometry(w, h, d), m, x, y, z);
+    p.rotation.x = rx;
+    gun.add(p);
+  };
+  switch (id) {
+    case "carabina":
+      part(wood, 0.07, 0.42, 0.13, 0, 0.18, 0.02);
+      part(wood, 0.065, 0.36, 0.09, 0, -0.2, 0);
+      barrel(0.03, 0.95, 0, 0.045);
+      break;
+    case "escopeta": // dois canos grossos e curtos
+      part(wood, 0.08, 0.4, 0.15, 0, 0.18, 0);
+      part(steel, 0.1, 0.16, 0.12, 0, -0.1, 0.02);
+      part(wood, 0.11, 0.26, 0.09, 0, -0.32, -0.02);
+      for (const sx of [-1, 1]) barrel(0.042, 0.78, sx * 0.043, 0.05);
+      break;
+    case "besta": {
+      part(wood, 0.075, 0.95, 0.1, 0, -0.1, 0);
+      const bow = mesh(new THREE.TorusGeometry(0.42, 0.028, 8, 24, Math.PI * 0.86), black, 0, -0.13, 0.05);
+      bow.rotation.z = Math.PI * 1.07;
+      gun.add(bow);
+      part(mat("#e8e2cf", 0.7), 0.76, 0.012, 0.012, 0, -0.24, 0.06);
+      barrel(0.014, 0.62, 0, 0.075, -0.36, mat("#d8c9a0", 0.8));
+      break;
+    }
+    case "metralhadora":
+      part(black, 0.1, 0.5, 0.16, 0, 0.02, 0.01);
+      part(black, 0.06, 0.24, 0.1, 0, 0.36, -0.02);
+      barrel(0.055, 0.34, 0, 0.03, -0.38, black);
+      barrel(0.028, 0.95, 0, 0.03, -0.62);
+      gun.add(mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.12, 16).rotateZ(Math.PI / 2), black, 0.08, -0.08, -0.13));
+      part(mat("#c9a227", 0.4, 0.6), 0.05, 0.05, 0.2, 0.08, -0.08, -0.02);
+      break;
+    case "granadas":
+      part(wood, 0.075, 0.36, 0.13, 0, 0.26, 0);
+      barrel(0.078, 0.62, 0, 0.03, -0.42, black);
+      gun.add(mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.22, 12), mat("#4d5a3a", 0.7), 0, -0.02, 0.02));
+      part(steel, 0.05, 0.05, 0.2, 0, -0.24, -0.08);
+      break;
+    case "fuzil":
+      part(black, 0.07, 0.62, 0.11, 0, 0.06, 0);
+      part(black, 0.05, 0.08, 0.26, 0, -0.06, -0.14, 0.25);
+      barrel(0.024, 0.92, 0, 0.03, -0.58);
+      part(steel, 0.035, 0.24, 0.05, 0, 0, 0.1);
+      break;
+  }
+  return gun;
+}
+
+const RAIDER_CLOTH: Record<VilaId, string[]> = {
+  ferrugem: ["#4a2f22", "#3b3431", "#5b3a26", "#46423d"],
+  luz: ["#7d5f22", "#6b5526", "#8a6a2a"],
+  porto: ["#2d4a5e", "#37424a", "#24394a"],
+  rodeio: ["#5a4a32", "#6b5a3d", "#4b5233"],
+};
+/** Saqueador: rosto coberto, a cor da vila no braço e a arma na mão. */
+function raiderGear(
+  vila: VilaId, torso: THREE.Group, head: THREE.Group, armL: THREE.Group, armR: THREE.Group, app: Appearance, rnd: () => number,
+) {
+  const accent = mat(VILAS[vila].color, 0.8), dark = mat("#26241f", 0.85), steel = mat("#7a7068", 0.45, 0.6);
+  const scarf = mesh(new THREE.CylinderGeometry(0.19, 0.2, 0.17, 16, 1, true), dark, 0, -0.03, 0.012);
+  scarf.scale.z = 1.04;
+  head.add(scarf);
+  armL.add(mesh(new THREE.CylinderGeometry(0.103, 0.1, 0.11, 12, 1, true), accent, 0, -0.17, 0));
+  if (vila === "ferrugem") { // óculos de solda, ombreira de pneu e, em alguns, capacete de lata
+    const hat = rnd();
+    if (hat < 0.38) head.add(mesh(new THREE.CylinderGeometry(0.19, 0.245, 0.2, 14), mat("#80624a", 0.55, 0.5), 0, 0.23, -0.01));
+    else if (hat < 0.62) head.add(mesh(new THREE.BoxGeometry(0.055, 0.2, 0.4), accent, 0, 0.25, -0.02));
+    for (const sx of [-1, 1]) head.add(mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.05, 12).rotateX(Math.PI / 2), steel, sx * 0.075, 0.115, 0.19));
+    head.add(mesh(new THREE.CylinderGeometry(0.215, 0.215, 0.05, 18, 1, true), dark, 0, 0.115, 0));
+    const tyre = mesh(new THREE.TorusGeometry(0.17, 0.07, 8, 18), mat("#1d1d1d", 0.95), rnd() < 0.5 ? -0.36 : 0.36, 0.66, 0);
+    tyre.rotation.y = Math.PI / 2;
+    torso.add(tyre);
+  } else if (vila === "luz") { // capacete de mineiro com a lanterna acesa e capa de chuva
+    const shell = mat("#3a4246", 0.5, 0.3);
+    head.add(mesh(new THREE.SphereGeometry(0.24, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.5), shell, 0, 0.11, -0.01));
+    head.add(mesh(new THREE.CylinderGeometry(0.262, 0.27, 0.03, 20), shell, 0, 0.115, 0));
+    head.add(mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.07, 14).rotateX(Math.PI / 2), dark, 0, 0.23, 0.215));
+    const lamp = new THREE.MeshStandardMaterial({ color: "#fff3c8", emissive: "#fff3c8", emissiveIntensity: 3.2, roughness: 0.3 });
+    head.add(mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.03, 14).rotateX(Math.PI / 2), lamp, 0, 0.23, 0.26));
+    const coat = mesh(new THREE.CylinderGeometry(0.285, 0.4, 0.98, 16, 1, true), mat("#b08a2c", 0.7), 0, 0.08, 0);
+    coat.scale.set(app.build, 1, 0.86);
+    torso.add(coat);
+    const sun = new THREE.MeshStandardMaterial({ color: "#ffe9a0", emissive: "#ffd766", emissiveIntensity: 0.9, roughness: 0.6 });
+    const badge = mesh(new THREE.CircleGeometry(0.085, 14), sun, 0.1, 0.42, 0.262);
+    badge.rotation.x = -0.1;
+    torso.add(badge);
+  } else if (vila === "porto") { // gorro de lã e colete salva-vidas
+    head.add(
+      mesh(new THREE.SphereGeometry(0.228, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.5), mat("#22313b", 0.95), 0, 0.09, -0.01),
+      mesh(new THREE.CylinderGeometry(0.232, 0.232, 0.06, 18, 1, true), accent, 0, 0.1, -0.01),
+    );
+    const vest = mesh(new THREE.CylinderGeometry(0.31, 0.33, 0.5, 16, 1, true), mat("#c8642c", 0.85), 0, 0.28, 0);
+    vest.scale.set(app.build, 1, 0.86);
+    torso.add(vest);
+  } else { // chapéu de vaqueiro e poncho
+    const felt = mat("#6a4a2c", 0.85);
+    head.add(mesh(new THREE.CylinderGeometry(0.38, 0.35, 0.04, 22), felt, 0, 0.15, 0), mesh(new THREE.CylinderGeometry(0.15, 0.2, 0.2, 16), felt, 0, 0.26, 0));
+    const poncho = mesh(new THREE.ConeGeometry(0.5, 0.6, 4, 1, true), accent, 0, 0.34, 0);
+    poncho.rotation.y = Math.PI / 4;
+    torso.add(poncho);
+  }
+  if (vila === "ferrugem" || vila === "porto") torso.add(mesh(new THREE.BoxGeometry(0.36, 0.36, 0.05), steel, 0, 0.34, vila === "porto" ? 0.285 : 0.215)); // chapa no peito
+  const r = rnd();
+  armR.add(weapon(r < 0.42 ? "carabina" : r < 0.72 ? "fuzil" : r < 0.9 ? "escopeta" : "metralhadora"));
+}
+
+/** O líder: chapéu de couro, colete refletivo de estrada e a arma da vez. */
+function leaderGear(torso: THREE.Group, head: THREE.Group, armR: THREE.Group, app: Appearance, gun: GunId) {
+  const leather = mat("#7b4a26", 0.8);
+  const brim = mesh(new THREE.CylinderGeometry(0.37, 0.33, 0.045, 24), leather, 0, 0.155, 0);
+  brim.scale.z = 0.86;
+  brim.rotation.x = -0.1;
+  const crown = mesh(new THREE.SphereGeometry(0.215, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.5), leather, 0, 0.15, -0.01);
+  crown.scale.set(1, 0.95, 1.02);
+  head.add(brim, crown);
+  const vest = mesh(new THREE.CylinderGeometry(0.305, 0.325, 0.56, 18, 1, true), mat("#f6c21c", 0.75), 0, 0.3, 0);
+  vest.scale.set(app.build, 1, 0.84);
+  torso.add(vest);
+  const strip = new THREE.MeshStandardMaterial({ color: "#f1f3ea", roughness: 0.35, emissive: "#f1f3ea", emissiveIntensity: 0.3 });
+  for (const y of [0.18, 0.38]) {
+    const band = mesh(new THREE.CylinderGeometry(0.316, 0.324, 0.055, 18, 1, true), strip.clone(), 0, y, 0);
+    band.scale.copy(vest.scale);
+    torso.add(band);
+  }
+  armR.add(weapon(gun));
+}
 
 // Um material só para todo mundo: cor, aspereza, metal e brilho de cada peça
 // vão gravados nos vértices. Cada figura vira 6 malhas em vez de umas 16.
@@ -347,6 +435,14 @@ export interface FigureOpts {
   zombie?: boolean;
   boss?: boolean;
   seed?: number;
+  /** O líder, com esta arma na mão. */
+  leader?: GunId;
+  /** Saqueador desta vila. */
+  raider?: VilaId;
+  /** Nível do equipamento da guarda. */
+  gear?: number;
+  /** Quem ainda está na estrada: de mochila, sem o uniforme da profissão. */
+  traveler?: boolean;
 }
 
 /** Monta a miniatura completa (~1,78 de altura antes da escala). */
@@ -355,7 +451,13 @@ export function buildFigure(
   opts: FigureOpts = {},
 ): Figure {
   const zombie = !!opts.zombie;
-  const app: Appearance = sv
+  const raidRnd = rngFrom((opts.seed ?? 1) + 77);
+  const app: Appearance = opts.raider
+    ? {
+        ...appearanceFor({ id: opts.seed ?? 1, name: "Bruno", role: "guarda", hue: 20 }),
+        shirt: RAIDER_CLOTH[opts.raider][Math.floor(raidRnd() * RAIDER_CLOTH[opts.raider].length)] ?? "#3b3431",
+      }
+    : sv
     ? appearanceFor(sv)
     : (() => {
         const rnd = rngFrom(opts.seed ?? 1);
@@ -369,6 +471,7 @@ export function buildFigure(
           height: 0.94 + rnd() * 0.14,
           build: 0.88 + rnd() * 0.5,
           shirt: pick(["#4c5548", "#5d5142", "#44505c", "#5c4444", "#3f4a3a", "#655a3d"]),
+          shirtHue: 0,
           pants: pick(PANTS),
           boots: pick(BOOTS),
         };
@@ -405,6 +508,11 @@ export function buildFigure(
   const shoulders = mesh(new THREE.SphereGeometry(0.27, 18, 12), shirtMat, 0, 0.62, 0);
   shoulders.scale.set(app.build * 1.18, 0.62, 0.8);
   torso.add(shoulders);
+  if (!zombie) { // gola: separa a camisa do pescoço
+    const collar = mesh(new THREE.TorusGeometry(0.115, 0.032, 8, 18), mat(`#${new THREE.Color(app.shirt).multiplyScalar(0.62).getHexString()}`, 0.9), 0, 0.755, 0);
+    collar.rotation.x = Math.PI / 2;
+    torso.add(collar);
+  }
   const belt = mesh(new THREE.TorusGeometry(0.245, 0.045, 8, 22), mat("#3a2c20", 0.85), 0, 0.02, 0);
   belt.rotation.x = Math.PI / 2;
   belt.scale.set(app.build, 0.8, 1);
@@ -478,7 +586,14 @@ export function buildFigure(
     }
   }
   buildHair(head, app, hairMat, zombie);
-  if (sv && !zombie) roleGear(sv.role, torso, head, armR, app);
+  if (opts.leader) leaderGear(torso, head, armR, app, opts.leader);
+  else if (opts.raider) raiderGear(opts.raider, torso, head, armL, armR, app, raidRnd);
+  else if (sv && opts.traveler) {
+    const pack = mat("#5f5a3c", 0.95), roll = mat("#8a7a5c", 0.95);
+    torso.add(mesh(new THREE.BoxGeometry(0.4, 0.5, 0.2), pack, 0, 0.36, -0.3));
+    torso.add(mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.48, 12).rotateZ(Math.PI / 2), roll, 0, 0.68, -0.29));
+    for (const sx of [-1, 1]) torso.add(mesh(new THREE.BoxGeometry(0.055, 0.5, 0.03), pack, sx * 0.17, 0.4, 0.205));
+  } else if (sv && !zombie) roleGear(sv.role, torso, head, armR, app, opts.gear);
 
   if (opts.boss) {
     // Colosso: ombreiras com espinhos e núcleo brilhante no peito
@@ -537,6 +652,38 @@ export function poseFigure(
   fig.group.rotation.x = -fall * (Math.PI / 2) * 0.94;
 }
 
+/** Líder na muralha: arma apontada (pitch < 0 mira para baixo), coice e corrida. */
+export function poseLeader(fig: Figure, time: number, o: { phase: number; moving: boolean; aiming: boolean; pitch: number; kick: number }) {
+  poseFigure(fig, o.phase, o.moving, time, 0, 1);
+  const up = o.aiming ? 1 : 0.42;
+  fig.armR.rotation.set((-Math.PI / 2 - o.pitch) * up - o.kick * 0.35, 0, -0.16 * up);
+  fig.armL.rotation.set((-Math.PI / 2 - o.pitch) * up * 0.94 - o.kick * 0.3, 0, 0.62 * up);
+  fig.torso.rotation.x = (o.aiming ? 0.1 : 0) - o.kick * 0.12;
+  if (o.aiming) fig.head.rotation.set(-o.pitch * 0.5, 0, -0.08);
+}
+
+/** Morador encurralado: encolhido, braços na frente do rosto, tremendo. */
+export function poseCornered(fig: Figure, time: number, seed: number) {
+  const shake = Math.sin(time * 34 + seed) * 0.05;
+  fig.legL.rotation.x = -0.45;
+  fig.legR.rotation.x = 0.5;
+  fig.armL.rotation.set(-2.1 + shake, 0, 0.35);
+  fig.armR.rotation.set(-1.95 - shake, 0, -0.35);
+  fig.torso.rotation.x = -0.22 + shake * 0.4;
+  fig.head.rotation.set(0.25, shake, 0);
+  fig.group.position.y = -0.1 * fig.scale;
+  fig.group.rotation.x = 0;
+}
+
+/** Sendo arrastado para fora: tropeça, puxado para a frente, com os braços presos. */
+export function poseHauled(fig: Figure, phase: number, time: number, seed: number) {
+  poseFigure(fig, phase, true, time, 0, seed);
+  fig.armL.rotation.set(-1.35, 0, -0.35);
+  fig.armR.rotation.set(-1.35, 0, 0.35);
+  fig.torso.rotation.x = 0.3 + Math.sin(phase * 0.5) * 0.14;
+  fig.head.rotation.set(-0.35, Math.sin(time * 5 + seed) * 0.5, 0);
+}
+
 export function disposeFigure(fig: Figure) {
   fig.group.traverse((o) => {
     if (o instanceof THREE.Mesh) {
@@ -552,11 +699,12 @@ let portraitRenderer: THREE.WebGLRenderer | null = null;
 const portraitCache = new Map<string, string>();
 let portraitFailed = false;
 
-const portraitKey = (sv: Survivor) => `${sv.id}:${sv.name}:${sv.role}:${sv.hue}`;
-export const cachedPortrait = (sv: Survivor) => portraitCache.get(portraitKey(sv)) ?? null;
+const portraitKey = (sv: Survivor, close: boolean) => `${sv.id}:${sv.name}:${sv.role}:${sv.hue}${close ? ":perto" : ""}`;
+export const cachedPortrait = (sv: Survivor, close = false) => portraitCache.get(portraitKey(sv, close)) ?? null;
 
-export function portraitUrl(sv: Survivor): string | null {
-  const key = portraitKey(sv);
+/** Foto da pessoa. `close`: do peito para cima, contra a parede com régua do posto de controle. */
+export function portraitUrl(sv: Survivor, close = false): string | null {
+  const key = portraitKey(sv, close);
   const hit = portraitCache.get(key);
   if (hit) return hit;
   if (portraitFailed) return null;
@@ -573,7 +721,7 @@ export function portraitUrl(sv: Survivor): string | null {
     }
     const renderer = portraitRenderer;
     const scene = new THREE.Scene();
-    const bg = new THREE.Color(ROLE_COLOR[sv.role]).multiplyScalar(0.32);
+    const bg = close ? new THREE.Color("#6f776c") : new THREE.Color(ROLE_COLOR[sv.role]).multiplyScalar(0.32);
     scene.background = bg;
     scene.fog = new THREE.Fog(bg, 7, 13);
 
@@ -585,11 +733,20 @@ export function portraitUrl(sv: Survivor): string | null {
     ground.receiveShadow = true;
     scene.add(ground);
 
-    const fig = buildFigure(sv);
-    fig.group.rotation.y = 0.5;
+    const fig = buildFigure(sv, { traveler: close }); // de perto, sem capacete nem chapéu: é o rosto que interessa
+    fig.group.rotation.y = close ? 0.24 : 0.5;
     poseFigure(fig, 0.6, false, 0, 0, sv.id);
     fig.armL.rotation.x = -0.25;
     fig.armL.rotation.z = 0.35;
+    if (close) {
+      fig.head.rotation.set(0, 0, 0);
+      const line = new THREE.MeshBasicMaterial({ color: "#d9ded2" });
+      for (let i = 0; i < 14; i++) { // régua de altura na parede
+        const mark = new THREE.Mesh(new THREE.PlaneGeometry(i % 2 ? 0.5 : 4, 0.013), line);
+        mark.position.set(i % 2 ? -0.95 : 0, 0.95 + i * 0.12, -0.75);
+        scene.add(mark);
+      }
+    }
     scene.add(fig.group);
 
     const sun = new THREE.DirectionalLight("#fff0d8", 3.1);
@@ -605,8 +762,14 @@ export function portraitUrl(sv: Survivor): string | null {
     scene.add(rim);
 
     const camera = new THREE.PerspectiveCamera(34, 168 / 210, 0.1, 30);
-    camera.position.set(1.55, 1.72, 4.35);
-    camera.lookAt(0, 1.02, 0);
+    if (close) {
+      const eye = 1.93 * fig.scale;
+      camera.position.set(0.18, eye + 0.06, 2.75);
+      camera.lookAt(0, eye - 0.22, 0);
+    } else {
+      camera.position.set(1.55, 1.72, 4.35);
+      camera.lookAt(0, 1.02, 0);
+    }
     renderer.render(scene, camera);
     const url = renderer.domElement.toDataURL("image/png");
     portraitCache.set(key, url);

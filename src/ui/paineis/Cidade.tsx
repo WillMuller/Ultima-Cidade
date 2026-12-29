@@ -77,8 +77,9 @@ export function CityPanel({ s, act, onSelectPlot }: { s: GameState; act: Act; on
               <button
                 type="button"
                 className={`${ghostBtn} shrink-0 px-3 py-2 text-sm`}
-                disabled={wallPct >= 100}
-                onClick={() => act((st) => repairWall(st))}
+                disabled={wallPct >= 100 || s.phase === "noite"}
+                title={s.phase === "noite" ? "De noite só dá para remendar: use a ordem Remendo" : undefined}
+                onClick={() => act(repairWall)}
               >
                 Reparar
               </button>

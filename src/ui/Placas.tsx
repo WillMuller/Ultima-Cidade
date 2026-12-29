@@ -1,13 +1,14 @@
 // Menu do jogo: um poste com placas de estrada reaproveitadas.
 // Tela larga: placas em seta, empilhadas no poste. Celular: placas em pé,
 // lado a lado na beira da estrada. As cores seguem a sinalização brasileira.
-import { Castle, Hammer, ShoppingBag, Swords, Users, type LucideIcon } from "lucide-react";
+import { Castle, Hammer, Shield, ShoppingBag, Swords, Users, type LucideIcon } from "lucide-react";
 
-export type Secao = "cidade" | "construir" | "pessoas" | "comercio" | "heroi";
+export type Secao = "cidade" | "construir" | "defesa" | "pessoas" | "comercio" | "heroi";
 
 export const SECOES: Record<Secao, { label: string; icon: LucideIcon; cor: string; tinta: string }> = {
   cidade: { label: "Cidade", icon: Castle, cor: "#0e5a3c", tinta: "#f1f3ea" }, // verde: localidades
   construir: { label: "Construir", icon: Hammer, cor: "#e8862a", tinta: "#1d1a08" }, // laranja: obras
+  defesa: { label: "Defesa", icon: Shield, cor: "#a5271b", tinta: "#f1f3ea" }, // vermelha: proibição
   pessoas: { label: "Pessoas", icon: Users, cor: "#1f5c9e", tinta: "#f1f3ea" }, // azul: serviços
   comercio: { label: "Comércio", icon: ShoppingBag, cor: "#6e4223", tinta: "#f1f3ea" }, // marrom: atrativos
   heroi: { label: "Herói", icon: Swords, cor: "#f1f3ea", tinta: "#1c201f" }, // branca: rodovia
