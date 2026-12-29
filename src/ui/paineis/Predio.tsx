@@ -23,6 +23,7 @@ import {
   demolishBuilding,
   assignSurvivor,
 } from "../../game";
+import { roleName } from "../../gate";
 import { FotoPredio } from "../Foto";
 import type { Secao } from "../Placas";
 import { type Act, Bar, CostLine, RES_ICON_COLOR, amberBtn, ghostBtn } from "../comum";
@@ -34,6 +35,10 @@ const ATALHO: Partial<Record<BuildingType, { label: string; secao: Secao }>> = {
   casa: { label: "Ver moradores", secao: "pessoas" },
   taverna: { label: "Ver moradores", secao: "pessoas" },
   hospital: { label: "Ver moradores", secao: "pessoas" },
+  oficina: { label: "Melhorar armas", secao: "defesa" },
+  quartel: { label: "Equipar a guarda", secao: "defesa" },
+  torre: { label: "Ver armas da defesa", secao: "defesa" },
+  muralha: { label: "Montar armas na muralha", secao: "defesa" },
 };
 
 export function BuildingPanel({
@@ -47,7 +52,7 @@ export function BuildingPanel({
   building: Building;
   act: Act;
   onDemolished: () => void;
-  onOpen: (secao: Secao) => void;
+  onOpen: (secao: Secao, type: BuildingType) => void;
 }) {
   const [confirmDemolish, setConfirmDemolish] = useState(false);
   const def = BUILDINGS[building.type];
@@ -120,7 +125,7 @@ export function BuildingPanel({
                 className="flex items-center gap-1 rounded-full bg-white/10 py-1 pl-2.5 pr-1 text-xs font-semibold"
               >
                 <span className="h-2 w-2 rounded-full" style={{ background: ROLE_COLOR[sv.role] }} />
-                {sv.name}, {ROLE_LABEL[sv.role].toLowerCase()} Nv {sv.level}
+                {sv.name}, {roleName(sv).toLowerCase()} Nv {sv.level}
                 <button
                   type="button"
                   aria-label={`Tirar ${sv.name} deste prédio`}
@@ -141,7 +146,7 @@ export function BuildingPanel({
       )}
 
       {atalho && (
-        <button type="button" className={`${ghostBtn} mt-4 w-full`} onClick={() => onOpen(atalho.secao)}>
+        <button type="button" className={`${ghostBtn} mt-4 w-full`} onClick={() => onOpen(atalho.secao, building.type)}>
           {atalho.label}
         </button>
       )}

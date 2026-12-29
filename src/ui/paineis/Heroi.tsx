@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { Coins, FlaskConical, Home, Sparkles } from "lucide-react";
 import {
-  ROLE_LABEL,
   type GameState,
   fmt,
   canAfford,
@@ -23,6 +22,7 @@ import {
   ACHIEVEMENTS,
   claimAchievement,
 } from "../../game";
+import { roleName } from "../../gate";
 import { Abas } from "../Abas";
 import { type Act, Bar, CostLine, amberBtn, ghostBtn, innerCls, sectionCls } from "../comum";
 
@@ -93,7 +93,7 @@ function MetaSection({ s, act }: { s: GameState; act: Act }) {
                 key={`${legend.name}-${i}`}
                 className="rounded-full border border-[var(--accent)]/50 bg-[var(--accent)]/10 px-2.5 py-1 text-xs font-semibold"
               >
-                ★ {legend.name}, {ROLE_LABEL[legend.role].toLowerCase()} Nv {legend.level}, Era {legend.era}, dia {legend.day}
+                ★ {legend.name}, {roleName(legend).toLowerCase()} Nv {legend.level}, Era {legend.era}, dia {legend.day}
               </span>
             ))}
           </div>
@@ -103,7 +103,7 @@ function MetaSection({ s, act }: { s: GameState; act: Act }) {
         <p className="font-display font-bold">Fundar Nova Era</p>
         <p className="mt-0.5 text-xs leading-snug text-[var(--dim)]">
           {canEra
-            ? `Sua Metrópole vira lenda: nova cidade do zero, mantendo herói, talentos, projetos, lendas e legado. Ganha +${prestigeGainPreview(s)} de prestígio. As hordas da Era ${s.era + 1} serão maiores — e a produção, maior também.`
+            ? `Sua Metrópole vira lenda: nova cidade do zero, mantendo herói, armas, talentos, projetos, lendas e legado. Ganha +${prestigeGainPreview(s)} de prestígio. As hordas da Era ${s.era + 1} serão maiores — e a produção, maior também.`
             : `Quando a cidade virar Metrópole, você pode fundar uma Nova Era: recomeçar maior, com prestígio e legado permanentes. Hoje: ${tier.name}.`}
         </p>
         {confirmEra ? (
